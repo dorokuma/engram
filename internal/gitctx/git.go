@@ -7,16 +7,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/dorokuma/engram/internal/memory"
 )
 
 const NotesRef = "refs/notes/engram"
+
+const repoIDFileName = "repo_id"
 
 // RepoInfo captures Git topology for either a main checkout or a linked worktree.
 type RepoInfo struct {
@@ -75,7 +79,7 @@ func Discover(ctx context.Context, startDir string) (RepoInfo, error) {
 	gitDir := resolveGitPath(worktreeRoot, gitDirRaw)
 	commonDir := resolveGitPath(worktreeRoot, commonDirRaw)
 
-	headSHA, _ := gitRun(ctx, worktreeRoot, "rev-parse", "--verify", "HEAD")
+	headSHA, _ := gitRun(ctx, worktreeRoot, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	branch, err := gitRun(ctx, worktreeRoot, "symbolic-ref", "--short", "HEAD")
 	if err != nil || branch == "" {
 		if len(headSHA) >= 7 {
@@ -112,16 +116,32 @@ func resolveGitPath(base, p string) string {
 }
 
 func computeRepoID(ctx context.Context, worktreeRoot, commonDir, headSHA string) string {
+	if persisted, err := ReadPersistedRepoID(commonDir); err == nil && persisted != "" {
+		return persisted
+	}
+
 	seed := commonDir
-	if headSHA != "" {
-		if roots, err := gitRun(ctx, worktreeRoot, "rev-list", "--max-parents=0", "HEAD"); err == nil && roots != "" {
+	if headSHA != "" && !isShallowRepository(ctx, worktreeRoot) {
+		if roots, err := gitRun(ctx, worktreeRoot, "rev-list", "--max-parents=0", "--end-of-options", headSHA); err == nil && roots != "" {
 			lines := strings.Split(strings.TrimSpace(roots), "\n")
 			if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
 				seed = "root:" + strings.TrimSpace(lines[len(lines)-1])
 			}
 		}
 	}
-	return hashRepoSeed(seed)
+	id := hashRepoSeed(seed)
+	// Persist canonical repo_id once the repository has at least one commit and
+	// <CommonDir>/engram already exists (avoids creating directories on read-only Discover
+	// and preserves unborn-repo -> first-commit migration).
+	if headSHA != "" {
+		_ = PersistRepoID(commonDir, id)
+	}
+	return id
+}
+
+func isShallowRepository(ctx context.Context, worktreeRoot string) bool {
+	out, err := gitRun(ctx, worktreeRoot, "rev-parse", "--is-shallow-repository")
+	return err == nil && strings.EqualFold(strings.TrimSpace(out), "true")
 }
 
 func hashRepoSeed(seed string) string {
@@ -129,25 +149,194 @@ func hashRepoSeed(seed string) string {
 	return "repo_" + hex.EncodeToString(sum[:8])
 }
 
+func isValidRepoID(id string) bool {
+	if !strings.HasPrefix(id, "repo_") || len(id) != 21 {
+		return false
+	}
+	for i := 5; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadPersistedRepoID reads the canonical repo_id stored under <commonDir>/engram/repo_id,
+// rejecting symlinks and malformed IDs.
+func ReadPersistedRepoID(commonDir string) (string, error) {
+	if strings.TrimSpace(commonDir) == "" {
+		return "", errors.New("empty common dir")
+	}
+	commonReal, err := resolveRealDir(commonDir)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(commonReal, "engram")
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", errors.New("engram metadata directory must be a non-symlink directory")
+	}
+	full := filepath.Join(dir, repoIDFileName)
+	st, err := os.Lstat(full)
+	if err != nil {
+		return "", err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", errors.New("repo_id must be a regular non-symlink file")
+	}
+	if st.Size() > 128 {
+		return "", errors.New("repo_id file exceeds maximum size")
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 129))
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(raw))
+	if !isValidRepoID(id) {
+		return "", fmt.Errorf("invalid persisted repo_id %q", id)
+	}
+	return id, nil
+}
+
+// PersistRepoID atomically stores canonical repoID at <commonDir>/engram/repo_id if
+// <commonDir>/engram already exists as a non-symlink directory.
+func PersistRepoID(commonDir, repoID string) error {
+	repoID = strings.TrimSpace(repoID)
+	if !isValidRepoID(repoID) {
+		return fmt.Errorf("invalid repo_id %q", repoID)
+	}
+	if strings.TrimSpace(commonDir) == "" {
+		return errors.New("empty common dir")
+	}
+	commonReal, err := resolveRealDir(commonDir)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(commonReal, "engram")
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return errors.New("engram metadata directory must be a non-symlink directory")
+	}
+	evalDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	if !isWithinDir(commonReal, evalDir) {
+		return errors.New("engram metadata directory escapes git common dir")
+	}
+	full := filepath.Join(evalDir, repoIDFileName)
+	if st, err := os.Lstat(full); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return errors.New("repo_id path must be a regular non-symlink file")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(evalDir, ".repo_id-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(repoID + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if st, err := os.Lstat(full); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return errors.New("repo_id path became non-regular before rename")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(tmpName, full); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// ResolveCommitRef validates that ref cannot be interpreted as a Git option and resolves
+// it to a canonical lowercase hexadecimal commit SHA.
+func ResolveCommitRef(ctx context.Context, worktreeRoot, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("empty git commit ref")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("invalid git ref %q: must not start with '-'", ref)
+	}
+	if strings.ContainsAny(ref, "\x00\r\n") {
+		return "", fmt.Errorf("invalid git ref %q: contains control characters", ref)
+	}
+	sha, err := gitRun(ctx, worktreeRoot, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve commit %q: %w", ref, err)
+	}
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if !isHexSHA(sha) {
+		return "", fmt.Errorf("resolved ref %q is not a valid commit SHA", ref)
+	}
+	return sha, nil
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // ChangedFiles returns normalized repository-relative paths currently staged, modified,
 // or untracked (excluding gitignored files).
 func ChangedFiles(ctx context.Context, worktreeRoot string) ([]string, error) {
 	var raw []string
 	cmds := [][]string{
-		{"diff", "--cached", "--name-only"},
-		{"diff", "--name-only"},
-		{"ls-files", "--others", "--exclude-standard"},
+		{"diff", "--cached", "--name-only", "-z"},
+		{"diff", "--name-only", "-z"},
+		{"ls-files", "--others", "--exclude-standard", "-z"},
 	}
 	for _, args := range cmds {
-		out, err := gitRun(ctx, worktreeRoot, args...)
+		out, err := gitRunRaw(ctx, worktreeRoot, args...)
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(out, "\n") {
-			if t := strings.TrimSpace(line); t != "" {
-				raw = append(raw, t)
-			}
-		}
+		raw = append(raw, splitNulNonEmpty(out)...)
 	}
 	return memory.NormalizeList(raw, true), nil
 }
@@ -158,17 +347,11 @@ func RecentCommitFiles(ctx context.Context, worktreeRoot string, n int) []string
 	if n <= 0 {
 		n = 1
 	}
-	out, err := gitRun(ctx, worktreeRoot, "log", "-n", strconv.Itoa(n), "--pretty=format:", "--name-only")
-	if err != nil || out == "" {
+	out, err := gitRunRaw(ctx, worktreeRoot, "log", "-n", strconv.Itoa(n), "-m", "--first-parent", "--pretty=format:", "--name-only", "-z")
+	if err != nil || len(out) == 0 {
 		return nil
 	}
-	var raw []string
-	for _, line := range strings.Split(out, "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			raw = append(raw, t)
-		}
-	}
-	return memory.NormalizeList(raw, true)
+	return parseNulPaths(out)
 }
 
 // ComputeDrift evaluates how much anchored pathGlobs have changed between anchorSHA and HEAD.
@@ -179,10 +362,18 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 			Note:  "missing anchor commit or unborn HEAD",
 		}
 	}
-	if _, err := gitRun(ctx, worktreeRoot, "cat-file", "-e", anchorSHA+"^{commit}"); err != nil {
+	resolvedAnchor, err := ResolveCommitRef(ctx, worktreeRoot, anchorSHA)
+	if err != nil {
 		return memory.DriftInfo{
 			Level: memory.FreshnessUnknown,
 			Note:  "anchor commit not reachable (rebased or shallow clone)",
+		}
+	}
+	resolvedHead, err := ResolveCommitRef(ctx, worktreeRoot, headSHA)
+	if err != nil {
+		return memory.DriftInfo{
+			Level: memory.FreshnessUnknown,
+			Note:  "HEAD commit not reachable",
 		}
 	}
 
@@ -195,7 +386,7 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 		}
 	}
 
-	if anchorSHA == headSHA {
+	if resolvedAnchor == resolvedHead {
 		return memory.DriftInfo{Level: memory.FreshnessFresh}
 	}
 
@@ -208,22 +399,39 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 	}
 
 	diverged := false
-	if _, err := gitRun(ctx, worktreeRoot, "merge-base", "--is-ancestor", anchorSHA, headSHA); err != nil {
+	if _, err := gitRun(ctx, worktreeRoot, "merge-base", "--is-ancestor", "--end-of-options", resolvedAnchor, resolvedHead); err != nil {
+		if ctx.Err() != nil {
+			return memory.DriftInfo{
+				Level: memory.FreshnessUnknown,
+				Note:  "unable to evaluate commit ancestry",
+			}
+		}
 		diverged = true
 	}
 
-	revRange := anchorSHA + ".." + headSHA
+	revRange := resolvedAnchor + ".." + resolvedHead
 	var commits int
-	var diffOut string
+	var diffRaw []byte
 	if diverged {
-		countArgs := append([]string{"rev-list", "--count", anchorSHA + "..." + headSHA, "--"}, pathspecs...)
-		if countStr, err := gitRun(ctx, worktreeRoot, countArgs...); err == nil {
-			commits, _ = strconv.Atoi(strings.TrimSpace(countStr))
+		countArgs := append([]string{"rev-list", "--count", "--cherry-pick", "--end-of-options", resolvedAnchor + "..." + resolvedHead, "--"}, pathspecs...)
+		countStr, err := gitRun(ctx, worktreeRoot, countArgs...)
+		if err != nil {
+			return memory.DriftInfo{
+				Level: memory.FreshnessUnknown,
+				Note:  "unable to compute diverged commit drift",
+			}
 		}
-		diffArgs := append([]string{"diff", "--numstat", anchorSHA, headSHA, "--"}, pathspecs...)
-		diffOut, _ = gitRun(ctx, worktreeRoot, diffArgs...)
+		commits, _ = strconv.Atoi(strings.TrimSpace(countStr))
+		diffArgs := append([]string{"diff", "--numstat", "-z", "--end-of-options", resolvedAnchor, resolvedHead, "--"}, pathspecs...)
+		diffRaw, err = gitRunRaw(ctx, worktreeRoot, diffArgs...)
+		if err != nil {
+			return memory.DriftInfo{
+				Level: memory.FreshnessUnknown,
+				Note:  "unable to compute diverged diff drift",
+			}
+		}
 	} else {
-		countArgs := append([]string{"rev-list", "--count", revRange, "--"}, pathspecs...)
+		countArgs := append([]string{"rev-list", "--count", "--end-of-options", revRange, "--"}, pathspecs...)
 		countStr, err := gitRun(ctx, worktreeRoot, countArgs...)
 		if err != nil {
 			return memory.DriftInfo{
@@ -232,10 +440,23 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 			}
 		}
 		commits, _ = strconv.Atoi(strings.TrimSpace(countStr))
-		diffArgs := append([]string{"diff", "--numstat", revRange, "--"}, pathspecs...)
-		diffOut, _ = gitRun(ctx, worktreeRoot, diffArgs...)
+		diffArgs := append([]string{"diff", "--numstat", "-z", "--end-of-options", revRange, "--"}, pathspecs...)
+		diffRaw, err = gitRunRaw(ctx, worktreeRoot, diffArgs...)
+		if err != nil {
+			return memory.DriftInfo{
+				Level: memory.FreshnessUnknown,
+				Note:  "unable to compute diff drift",
+			}
+		}
 	}
-	linesChanged := sumNumstat(diffOut)
+	linesChanged, binaryChanged := sumNumstatZ(diffRaw)
+
+	// Rebase with identical final file content on the anchored paths should not trigger false drift.
+	if diverged && linesChanged == 0 && !binaryChanged {
+		return memory.DriftInfo{
+			Level: memory.FreshnessFresh,
+		}
+	}
 
 	info := memory.DriftInfo{
 		CommitsSince: commits,
@@ -244,10 +465,18 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 	switch {
 	case commits >= 4 || linesChanged >= 80:
 		info.Level = memory.FreshnessStale
-		info.Note = fmt.Sprintf("%d commits / %d lines changed since anchor — verify before trusting", commits, linesChanged)
-	case commits > 0 || linesChanged > 0:
+		if binaryChanged && linesChanged == 0 {
+			info.Note = fmt.Sprintf("%d commits / binary file changed since anchor — verify before trusting", commits)
+		} else {
+			info.Note = fmt.Sprintf("%d commits / %d lines changed since anchor — verify before trusting", commits, linesChanged)
+		}
+	case commits > 0 || linesChanged > 0 || binaryChanged:
 		info.Level = memory.FreshnessAging
-		info.Note = fmt.Sprintf("%d commit(s) / %d lines changed since anchor", commits, linesChanged)
+		if binaryChanged && linesChanged == 0 {
+			info.Note = fmt.Sprintf("%d commit(s) / binary file changed since anchor", commits)
+		} else {
+			info.Note = fmt.Sprintf("%d commit(s) / %d lines changed since anchor", commits, linesChanged)
+		}
 	default:
 		info.Level = memory.FreshnessFresh
 	}
@@ -257,16 +486,24 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 	return info
 }
 
+func isGlobPattern(p string) bool {
+	return strings.ContainsAny(p, "*?[{")
+}
+
 func findDeletedLiteralPaths(worktreeRoot string, pathGlobs []string) []string {
 	var missing []string
 	for _, raw := range pathGlobs {
 		p := memory.NormalizePath(raw)
-		if p == "" || strings.ContainsAny(p, "*?[") {
+		if p == "" || isGlobPattern(p) {
 			continue
 		}
-		full := filepath.Join(worktreeRoot, filepath.FromSlash(p))
-		if _, err := os.Stat(full); err != nil {
-			if os.IsNotExist(err) {
+		relFS := filepath.FromSlash(p)
+		if !filepath.IsLocal(relFS) {
+			continue
+		}
+		full := filepath.Join(worktreeRoot, relFS)
+		if _, err := os.Lstat(full); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 				missing = append(missing, p)
 			}
 		}
@@ -283,10 +520,12 @@ func buildPathspecs(pathGlobs []string) ([]string, bool) {
 			continue
 		}
 		hasSpecific = true
-		if strings.ContainsAny(p, "*?[") {
-			specs = append(specs, ":(glob)"+p)
-		} else {
-			specs = append(specs, p)
+		for _, expanded := range expandBraceGlob(p) {
+			if strings.ContainsAny(expanded, "*?[") {
+				specs = append(specs, ":(glob)"+expanded)
+			} else {
+				specs = append(specs, ":(literal)"+expanded)
+			}
 		}
 	}
 	if !hasSpecific {
@@ -295,42 +534,280 @@ func buildPathspecs(pathGlobs []string) ([]string, bool) {
 	return specs, false
 }
 
-func sumNumstat(out string) int {
-	total := 0
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
+// expandBraceGlob expands simple "{a,b}" brace alternatives so Git pathspecs match
+// brace-glob anchors such as "a/{b,c}.go" (Git's :(glob) does not natively expand braces).
+func expandBraceGlob(pattern string) []string {
+	const maxExpansions = 32
+	results := []string{pattern}
+	for {
+		expandedAny := false
+		var next []string
+		for _, cur := range results {
+			open := strings.IndexByte(cur, '{')
+			if open < 0 {
+				next = append(next, cur)
+				continue
+			}
+			depth := 0
+			closeIdx := -1
+			var alts []string
+			segStart := open + 1
+			for i := open; i < len(cur); i++ {
+				switch cur[i] {
+				case '{':
+					depth++
+				case '}':
+					depth--
+					if depth == 0 {
+						alts = append(alts, cur[segStart:i])
+						closeIdx = i
+					}
+				case ',':
+					if depth == 1 {
+						alts = append(alts, cur[segStart:i])
+						segStart = i + 1
+					}
+				}
+				if closeIdx >= 0 {
+					break
+				}
+			}
+			if closeIdx < 0 || len(alts) == 0 {
+				next = append(next, cur)
+				continue
+			}
+			prefix := cur[:open]
+			suffix := cur[closeIdx+1:]
+			if len(next)+len(alts) > maxExpansions {
+				return []string{pattern}
+			}
+			for _, alt := range alts {
+				next = append(next, prefix+alt+suffix)
+			}
+			expandedAny = true
+		}
+		results = next
+		if !expandedAny {
+			break
+		}
+	}
+	return results
+}
+
+func sumNumstatZ(raw []byte) (linesChanged int, binaryChanged bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	parts := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(parts); i++ {
+		if len(parts[i]) == 0 {
+			continue
+		}
+		fields := strings.SplitN(string(parts[i]), "\t", 3)
 		if len(fields) < 3 {
+			continue
+		}
+		// In `git diff --numstat -z`, renames emit "<add>\t<del>\t\0<old>\0<new>\0".
+		if fields[2] == "" {
+			i += 2
+		}
+		if fields[0] == "-" && fields[1] == "-" {
+			binaryChanged = true
 			continue
 		}
 		add, err1 := strconv.Atoi(fields[0])
 		del, err2 := strconv.Atoi(fields[1])
 		if err1 == nil {
-			total += add
+			linesChanged += add
 		}
 		if err2 == nil {
-			total += del
+			linesChanged += del
 		}
 	}
-	return total
+	return linesChanged, binaryChanged
 }
 
-// BranchMerged reports whether branchName is already merged into HEAD (either still present as a local
-// ref that is an ancestor of HEAD, or cleaned up after its anchor commit became an ancestor of HEAD).
+// BranchMerged reports whether branchName has actually been merged into HEAD (via merge commit,
+// rebase merge, or squash merge), avoiding false positives on zero-unique-commit branches,
+// parent branches of feature sub-branches, and default/integration branches.
 func BranchMerged(ctx context.Context, worktreeRoot, branchName, currentBranch, anchorSHA string) bool {
 	branchName = strings.TrimSpace(branchName)
+	currentBranch = strings.TrimSpace(currentBranch)
+	anchorSHA = strings.TrimSpace(anchorSHA)
 	if branchName == "" || branchName == currentBranch || branchName == "HEAD" || strings.HasPrefix(branchName, "detached@") {
 		return false
 	}
-	if _, err := gitRun(ctx, worktreeRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); err == nil {
-		_, err := gitRun(ctx, worktreeRoot, "merge-base", "--is-ancestor", "refs/heads/"+branchName, "HEAD")
-		return err == nil
+	if strings.HasPrefix(branchName, "-") || strings.ContainsAny(branchName, "\x00\r\n") {
+		return false
 	}
-	// Feature branch already deleted after merge: verify its anchor commit is an ancestor of HEAD.
-	if branchName != "main" && branchName != "master" && strings.TrimSpace(anchorSHA) != "" {
-		_, err := gitRun(ctx, worktreeRoot, "merge-base", "--is-ancestor", anchorSHA, "HEAD")
-		return err == nil
+	if isDefaultBranch(ctx, worktreeRoot, branchName) {
+		return false
+	}
+	headSHA, err := ResolveCommitRef(ctx, worktreeRoot, "HEAD")
+	if err != nil {
+		return false
+	}
+
+	// If the local branch ref still exists, inspect its current tip.
+	if tipSHA, err := ResolveCommitRef(ctx, worktreeRoot, "refs/heads/"+branchName); err == nil {
+		return commitMergedIntoHead(ctx, worktreeRoot, tipSHA, headSHA)
+	}
+
+	// Branch ref was deleted: resolve anchorSHA and verify actual merge/rebase/squash into HEAD.
+	if anchorSHA == "" {
+		return false
+	}
+	resolvedAnchor, err := ResolveCommitRef(ctx, worktreeRoot, anchorSHA)
+	if err != nil {
+		return false
+	}
+	return commitMergedIntoHead(ctx, worktreeRoot, resolvedAnchor, headSHA)
+}
+
+func isDefaultBranch(ctx context.Context, worktreeRoot, branchName string) bool {
+	switch strings.ToLower(branchName) {
+	case "main", "master", "develop", "development", "trunk", "default":
+		return true
+	}
+	if out, err := gitRun(ctx, worktreeRoot, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil && out != "" {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(out), "origin/")
+		if trimmed != "" && trimmed == branchName {
+			return true
+		}
 	}
 	return false
+}
+
+func commitMergedIntoHead(ctx context.Context, worktreeRoot, targetSHA, headSHA string) bool {
+	if targetSHA == "" || headSHA == "" || targetSHA == headSHA {
+		return false
+	}
+	if isMergedViaMergeCommit(ctx, worktreeRoot, targetSHA, headSHA) {
+		return true
+	}
+	if isRebaseMerged(ctx, worktreeRoot, targetSHA, headSHA) {
+		return true
+	}
+	if isSquashMerged(ctx, worktreeRoot, targetSHA, headSHA) {
+		return true
+	}
+	return false
+}
+
+// isMergedViaMergeCommit checks whether targetSHA is reachable from HEAD through a
+// non-first parent of a merge commit along HEAD's first-parent ancestry path.
+// This rejects commits that were already on HEAD's first-parent line (such as
+// zero-unique-commit topic branches or parent branches of a feature sub-branch).
+func isMergedViaMergeCommit(ctx context.Context, worktreeRoot, targetSHA, headSHA string) bool {
+	if _, err := gitRun(ctx, worktreeRoot, "merge-base", "--is-ancestor", "--end-of-options", targetSHA, headSHA); err != nil {
+		return false
+	}
+	mergesOut, err := gitRun(ctx, worktreeRoot, "rev-list", "--merges", "--ancestry-path", "--end-of-options", targetSHA+".."+headSHA)
+	if err != nil || strings.TrimSpace(mergesOut) == "" {
+		return false
+	}
+	fpOut, err := gitRun(ctx, worktreeRoot, "rev-list", "--topo-order", "--first-parent", "--ancestry-path", "--parents", "--end-of-options", targetSHA+".."+headSHA)
+	if err != nil || strings.TrimSpace(fpOut) == "" {
+		return false
+	}
+	lines := strings.Split(strings.TrimSpace(fpOut), "\n")
+	oldest := strings.TrimSpace(lines[len(lines)-1])
+	fields := strings.Fields(oldest)
+	// fields = [commit, parent1, parent2, ...]; must be a merge commit (>= 2 parents).
+	if len(fields) < 3 {
+		return false
+	}
+	firstParent := fields[1]
+	// If targetSHA is already an ancestor of firstParent, it was on the mainline BEFORE this merge.
+	if _, err := gitRun(ctx, worktreeRoot, "merge-base", "--is-ancestor", "--end-of-options", targetSHA, firstParent); err == nil {
+		return false
+	}
+	return true
+}
+
+// isRebaseMerged uses `git cherry HEAD <target>` to detect rebase-merged branches
+// (all commits in HEAD..target have equivalent patch-ids in HEAD, and at least one commit exists).
+func isRebaseMerged(ctx context.Context, worktreeRoot, targetSHA, headSHA string) bool {
+	out, err := gitRun(ctx, worktreeRoot, "cherry", "--end-of-options", headSHA, targetSHA)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return false
+	}
+	hasMinus := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "+ ") {
+			return false
+		}
+		if strings.HasPrefix(line, "- ") {
+			hasMinus = true
+		}
+	}
+	return hasMinus
+}
+
+// isSquashMerged checks whether the squashed diff of targetSHA since its merge-base with HEAD
+// matches the patch-id of a commit on HEAD's first-parent history since that merge-base.
+func isSquashMerged(ctx context.Context, worktreeRoot, targetSHA, headSHA string) bool {
+	mb, err := gitRun(ctx, worktreeRoot, "merge-base", "--end-of-options", headSHA, targetSHA)
+	if err != nil {
+		return false
+	}
+	mb = strings.ToLower(strings.TrimSpace(mb))
+	if !isHexSHA(mb) || mb == targetSHA || mb == headSHA {
+		return false
+	}
+	diffRaw, err := gitRunRaw(ctx, worktreeRoot, "diff", "--end-of-options", mb, targetSHA, "--")
+	if err != nil || len(bytes.TrimSpace(diffRaw)) == 0 {
+		return false
+	}
+	targetPatchID, err := computeSinglePatchID(ctx, worktreeRoot, diffRaw)
+	if err != nil || targetPatchID == "" || strings.Trim(targetPatchID, "0") == "" {
+		return false
+	}
+	logPatchRaw, err := gitRunRaw(ctx, worktreeRoot, "log", "-p", "--first-parent", "--max-count=100", "--end-of-options", mb+".."+headSHA, "--")
+	if err != nil || len(logPatchRaw) == 0 {
+		return false
+	}
+	patchIDs, err := computePatchIDs(ctx, worktreeRoot, logPatchRaw)
+	if err != nil {
+		return false
+	}
+	for _, pid := range patchIDs {
+		if pid == targetPatchID {
+			return true
+		}
+	}
+	return false
+}
+
+func computeSinglePatchID(ctx context.Context, worktreeRoot string, diff []byte) (string, error) {
+	ids, err := computePatchIDs(ctx, worktreeRoot, diff)
+	if err != nil || len(ids) == 0 {
+		return "", err
+	}
+	return ids[0], nil
+}
+
+func computePatchIDs(ctx context.Context, worktreeRoot string, input []byte) ([]string, error) {
+	cmd := gitCmd(ctx, worktreeRoot, "patch-id", "--stable")
+	cmd.Stdin = bytes.NewReader(input)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git patch-id: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	var ids []string
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 1 && fields[0] != "" {
+			ids = append(ids, fields[0])
+		}
+	}
+	return ids, nil
 }
 
 // CommitInfo holds commit metadata and modified paths for trailer extraction.
@@ -341,33 +818,37 @@ type CommitInfo struct {
 	Files   []string
 }
 
-// ReadCommit reads a commit's full message and touched files.
+// ReadCommit reads a commit's full message and touched files (including merge commits).
 func ReadCommit(ctx context.Context, worktreeRoot, ref string) (CommitInfo, error) {
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
-	sha, err := gitRun(ctx, worktreeRoot, "rev-parse", "--verify", ref+"^{commit}")
+	sha, err := ResolveCommitRef(ctx, worktreeRoot, ref)
 	if err != nil {
-		return CommitInfo{}, fmt.Errorf("resolve commit %q: %w", ref, err)
+		return CommitInfo{}, err
 	}
-	msg, err := gitRun(ctx, worktreeRoot, "log", "-1", "--format=%B", sha)
+	msg, err := gitRun(ctx, worktreeRoot, "log", "-1", "--format=%B", "--end-of-options", sha, "--")
 	if err != nil {
 		return CommitInfo{}, fmt.Errorf("read commit message: %w", err)
 	}
-	filesOut, _ := gitRun(ctx, worktreeRoot, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
-	var files []string
-	for _, line := range strings.Split(filesOut, "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			files = append(files, t)
-		}
-	}
+	filesRaw, _ := gitRunRaw(ctx, worktreeRoot, "show", "--first-parent", "-m", "--name-only", "-z", "--format=", "--end-of-options", sha, "--")
 	branch, _ := gitRun(ctx, worktreeRoot, "symbolic-ref", "--short", "HEAD")
 	return CommitInfo{
 		SHA:     sha,
 		Branch:  branch,
 		Message: msg,
-		Files:   memory.NormalizeList(files, true),
+		Files:   parseNulPaths(filesRaw),
 	}, nil
+}
+
+// NotesRefPresent reports whether refs/notes/engram exists and has at least one note entry,
+// without reading any note blobs.
+func NotesRefPresent(ctx context.Context, worktreeRoot string) bool {
+	out, err := gitRun(ctx, worktreeRoot, "notes", "--ref="+NotesRef, "list")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) != ""
 }
 
 // WriteNotesLedger writes a JSONL memory ledger to refs/notes/engram attached to targetCommit.
@@ -375,7 +856,11 @@ func WriteNotesLedger(ctx context.Context, worktreeRoot, targetCommit string, pa
 	if strings.TrimSpace(targetCommit) == "" {
 		return errors.New("cannot write git notes without a HEAD commit")
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", worktreeRoot, "notes", "--ref="+NotesRef, "add", "-f", "-F", "-", targetCommit)
+	sha, err := ResolveCommitRef(ctx, worktreeRoot, targetCommit)
+	if err != nil {
+		return fmt.Errorf("invalid target commit %q: %w", targetCommit, err)
+	}
+	cmd := gitCmd(ctx, worktreeRoot, "notes", "--ref="+NotesRef, "add", "-f", "-F", "-", "--end-of-options", sha)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -398,9 +883,11 @@ func ReadNotesLedgers(ctx context.Context, worktreeRoot string) ([][]byte, error
 		if len(fields) < 1 {
 			continue
 		}
-		blobSHA := fields[0]
-		cmd := exec.CommandContext(ctx, "git", "-C", worktreeRoot, "cat-file", "blob", blobSHA)
-		data, err := cmd.Output()
+		blobSHA := strings.ToLower(fields[0])
+		if !isHexSHA(blobSHA) {
+			continue
+		}
+		data, err := gitRunRaw(ctx, worktreeRoot, "cat-file", "blob", blobSHA)
 		if err != nil {
 			continue
 		}
@@ -409,9 +896,82 @@ func ReadNotesLedgers(ctx context.Context, worktreeRoot string) ([][]byte, error
 	return payloads, nil
 }
 
-func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	fullArgs := append([]string{"-C", dir}, args...)
+// PruneNotesExcept removes all note entries under refs/notes/engram except the note
+// attached to keepCommit, returning the number of pruned note entries.
+func PruneNotesExcept(ctx context.Context, worktreeRoot, keepCommit string) (int, error) {
+	keepSHA, err := ResolveCommitRef(ctx, worktreeRoot, keepCommit)
+	if err != nil {
+		return 0, fmt.Errorf("invalid keep commit %q: %w", keepCommit, err)
+	}
+	out, err := gitRun(ctx, worktreeRoot, "notes", "--ref="+NotesRef, "list")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return 0, nil
+	}
+	var toRemove []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		targetSHA := strings.ToLower(fields[1])
+		if !isHexSHA(targetSHA) || targetSHA == keepSHA {
+			continue
+		}
+		toRemove = append(toRemove, targetSHA)
+	}
+	if len(toRemove) == 0 {
+		return 0, nil
+	}
+	const batchSize = 200
+	pruned := 0
+	for i := 0; i < len(toRemove); i += batchSize {
+		end := i + batchSize
+		if end > len(toRemove) {
+			end = len(toRemove)
+		}
+		args := append([]string{"notes", "--ref=" + NotesRef, "remove", "--ignore-missing", "--end-of-options"}, toRemove[i:end]...)
+		if _, err := gitRun(ctx, worktreeRoot, args...); err != nil {
+			return pruned, err
+		}
+		pruned += end - i
+	}
+	return pruned, nil
+}
+
+var blockedGitEnvVars = map[string]struct{}{
+	"GIT_DIR":                          {},
+	"GIT_WORK_TREE":                    {},
+	"GIT_INDEX_FILE":                   {},
+	"GIT_COMMON_DIR":                   {},
+	"GIT_OBJECT_DIRECTORY":             {},
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+}
+
+func sanitizedGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			if _, blocked := blockedGitEnvVars[entry[:idx]]; blocked {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, len(args)+4)
+	fullArgs = append(fullArgs, "-C", dir, "-c", "core.quotepath=false")
+	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = sanitizedGitEnv()
+	return cmd
+}
+
+func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := gitCmd(ctx, dir, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -419,4 +979,64 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+func gitRunRaw(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := gitCmd(ctx, dir, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func splitNulNonEmpty(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	parts := bytes.Split(raw, []byte{0})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		out = append(out, string(p))
+	}
+	return out
+}
+
+func parseNulPaths(raw []byte) []string {
+	return memory.NormalizeList(splitNulNonEmpty(raw), true)
+}
+
+func resolveRealDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(real)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", dir)
+	}
+	return real, nil
+}
+
+func isWithinDir(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == "" {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
