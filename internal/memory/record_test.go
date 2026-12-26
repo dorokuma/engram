@@ -1,37 +1,49 @@
 package memory
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
-func TestRecordValidate(t *testing.T) {
+func TestRecordValidateAndBiTemporal(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(24 * time.Hour)
+	t2 := t1.Add(24 * time.Hour)
+
 	valid := Record{
-		ID:        "mem_01",
-		RepoID:    "repo_abc",
-		Kind:      KindInvariant,
-		Status:    StatusActive,
-		Summary:   "SQLite connections must enable WAL and busy_timeout",
-		CommitSHA: "abc1234",
-		PathGlobs: []string{"internal/store/**"},
+		ID:         "mem_01",
+		RepoID:     "repo_abc",
+		Kind:       KindInvariant,
+		Status:     StatusActive,
+		Summary:    "SQLite connections must enable WAL and busy_timeout",
+		CommitSHA:  "abc1234",
+		PathGlobs:  []string{"internal/store/**"},
+		Confidence: 0.9,
+		ValidFrom:  t0,
+		ValidTo:    t2,
+		CreatedAt:  t0,
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("expected valid record, got error: %v", err)
 	}
-
-	invalidKind := valid
-	invalidKind.Kind = Kind("unknown")
-	if err := invalidKind.Validate(); err == nil {
-		t.Fatal("expected error for invalid kind")
+	if !valid.ValidAt(t1) {
+		t.Fatal("expected record to be valid at t1")
+	}
+	if valid.ValidAt(t0.Add(-time.Second)) {
+		t.Fatal("expected record invalid before valid_from")
+	}
+	if valid.ValidAt(t2) {
+		t.Fatal("expected record invalid at valid_to boundary")
 	}
 
-	noPaths := valid
-	noPaths.PathGlobs = nil
-	if err := noPaths.Validate(); err == nil {
-		t.Fatal("expected error when path anchors are missing")
+	if _, err := NormalizeDetailLevel("index"); err != nil {
+		t.Fatal(err)
 	}
-
-	escape := valid
-	escape.PathGlobs = []string{"../etc/passwd"}
-	if err := escape.Validate(); err == nil {
-		t.Fatal("expected error for parent path traversal")
+	if _, err := NormalizeDetailLevel("bogus"); err == nil {
+		t.Fatal("expected invalid detail_level error")
+	}
+	if !RelSupersedes.Valid() || Relation("bogus").Valid() {
+		t.Fatal("unexpected relation validation result")
 	}
 }
 

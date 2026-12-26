@@ -53,7 +53,7 @@ func TestStoreConcurrentMultiHandleWAL(t *testing.T) {
 					return
 				}
 				if i%3 == 0 {
-					if _, err := st.Reanchor(ctx, "repo_concurrent", rec.ID, "def5678", "main"); err != nil {
+					if _, err := st.Reanchor(ctx, "repo_concurrent", rec.ID, "def5678", "main", nil); err != nil {
 						errs <- fmt.Errorf("worker %d reanchor %d: %w", workerID, i, err)
 						return
 					}
