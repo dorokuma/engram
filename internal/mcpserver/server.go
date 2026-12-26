@@ -3,12 +3,16 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/dorokuma/engram/internal/gitctx"
 	"github.com/dorokuma/engram/internal/memory"
 	"github.com/dorokuma/engram/internal/service"
 	"github.com/dorokuma/engram/internal/store"
@@ -35,7 +39,7 @@ type Args struct {
 	Action               string   `json:"action" jsonschema:"Operation: prime, recall, timeline, batch_get, record, link, graph, check_diff, audit, verify, consolidate, doctor, list, get, supersede, archive, sync_push, sync_pull"`
 	ProjectPath          string   `json:"project_path,omitempty" jsonschema:"Optional absolute path inside a Git repository or worktree. Defaults to server startup directory."`
 	Kind                 string   `json:"kind,omitempty" jsonschema:"Memory kind: decision, pitfall, invariant, or dead_end"`
-	Status               string   `json:"status,omitempty" jsonschema:"Filter status for list: active, superseded, archived"`
+	Status               string   `json:"status,omitempty" jsonschema:"Filter status for list: active, superseded, archived, or all"`
 	DetailLevel          string   `json:"detail_level,omitempty" jsonschema:"Progressive disclosure tier for recall: index, summary (default), or full"`
 	Summary              string   `json:"summary,omitempty" jsonschema:"Concise 1-line engineering fact (required for record)"`
 	Detail               string   `json:"detail,omitempty" jsonschema:"Supporting rationale, root cause, or rule detail"`
@@ -76,8 +80,9 @@ type Args struct {
 
 // Config configures an Engram MCP server instance.
 type Config struct {
-	DefaultWorkDir string
-	DBOverride     string
+	DefaultWorkDir        string
+	DBOverride            string
+	RestrictToDefaultRepo bool
 }
 
 // NewServer builds an official MCP server exposing the single multiplexed 'engram' tool,
@@ -111,6 +116,32 @@ func RunStdio(ctx context.Context, cfg Config) error {
 	return srv.Run(ctx, &mcp.StdioTransport{})
 }
 
+func openResourceService(ctx context.Context, cfg Config, uri string) (*service.Service, error) {
+	svc, err := service.Open(ctx, cfg.DefaultWorkDir, cfg.DBOverride)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if isMissingRepoOrStoreErr(err) {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		return nil, err
+	}
+	return svc, nil
+}
+
+func isMissingRepoOrStoreErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrNotFound) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "not inside a git repository") ||
+		strings.Contains(msg, "no such file or directory")
+}
+
 func registerResources(srv *mcp.Server, cfg Config) {
 	srv.AddResource(&mcp.Resource{
 		URI:         "engram://prime",
@@ -118,7 +149,7 @@ func registerResources(srv *mcp.Server, cfg Config) {
 		Description: "Compact progressive-disclosure index of active codebase invariants, pitfalls, and working-tree memories.",
 		MIMEType:    "text/markdown",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		svc, err := service.Open(ctx, cfg.DefaultWorkDir, cfg.DBOverride)
+		svc, err := openResourceService(ctx, cfg, req.Params.URI)
 		if err != nil {
 			return nil, err
 		}
@@ -142,7 +173,7 @@ func registerResources(srv *mcp.Server, cfg Config) {
 		Description: "JSON status snapshot covering RepoID, worktree topology, active/stale counts, and embedder backend.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		svc, err := service.Open(ctx, cfg.DefaultWorkDir, cfg.DBOverride)
+		svc, err := openResourceService(ctx, cfg, req.Params.URI)
 		if err != nil {
 			return nil, err
 		}
@@ -159,10 +190,14 @@ func registerResources(srv *mcp.Server, cfg Config) {
 			"fresh":            rep.FreshCount,
 			"aging":            rep.AgingCount,
 			"stale":            rep.StaleCount,
+			"unknown":          rep.UnknownCount,
 			"symbol_drifts":    rep.SymbolDrifts,
 			"merged_dead_ends": rep.MergedDeadEnds,
 		}
-		raw, _ := json.MarshalIndent(payload, "", "  ")
+		raw, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("marshal status payload: %w", err)
+		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{{
 				URI:      req.Params.URI,
@@ -178,7 +213,7 @@ func registerResources(srv *mcp.Server, cfg Config) {
 		Description: "Live Git churn and AST symbol drift report for all active memories.",
 		MIMEType:    "text/markdown",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		svc, err := service.Open(ctx, cfg.DefaultWorkDir, cfg.DBOverride)
+		svc, err := openResourceService(ctx, cfg, req.Params.URI)
 		if err != nil {
 			return nil, err
 		}
@@ -240,6 +275,95 @@ func registerPrompts(srv *mcp.Server) {
 	})
 }
 
+func canonicalDirPath(dir string) string {
+	clean := filepath.Clean(dir)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	return clean
+}
+
+// resolveTargetRepo validates project_path, resolves canonical Git CommonDir identities,
+// enforces RestrictToDefaultRepo when enabled, and isolates DBOverride strictly to the default repo.
+func resolveTargetRepo(ctx context.Context, cfg Config, projectPath string) (workDir, dbOverride string, err error) {
+	defaultWorkDir := strings.TrimSpace(cfg.DefaultWorkDir)
+	if defaultWorkDir == "" {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil {
+			return "", "", fmt.Errorf("resolve working directory: %w", wdErr)
+		}
+		defaultWorkDir = wd
+	}
+	defaultWorkDir = canonicalDirPath(defaultWorkDir)
+	dbOverride = strings.TrimSpace(cfg.DBOverride)
+
+	trimmedPP := strings.TrimSpace(projectPath)
+	if trimmedPP == "" {
+		return defaultWorkDir, dbOverride, nil
+	}
+	if !filepath.IsAbs(trimmedPP) {
+		return "", "", fmt.Errorf("project_path must be an absolute path, got %q", trimmedPP)
+	}
+
+	targetWorkDir := canonicalDirPath(trimmedPP)
+	targetInfo, targetErr := gitctx.Discover(ctx, targetWorkDir)
+	if targetErr != nil {
+		return "", "", fmt.Errorf("open engram repo: %w", targetErr)
+	}
+	defaultInfo, defaultErr := gitctx.Discover(ctx, defaultWorkDir)
+	sameRepo := defaultErr == nil && defaultInfo.CommonDir != "" && targetInfo.CommonDir == defaultInfo.CommonDir
+
+	if cfg.RestrictToDefaultRepo && !sameRepo {
+		return "", "", fmt.Errorf("project_path %q escapes pinned repository", trimmedPP)
+	}
+	if dbOverride != "" && !sameRepo {
+		dbOverride = ""
+	}
+	return targetWorkDir, dbOverride, nil
+}
+
+func parseKind(raw string, required bool) (memory.Kind, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		if required {
+			return "", errors.New("kind is required (must be decision, pitfall, invariant, or dead_end)")
+		}
+		return "", nil
+	}
+	k := memory.Kind(v)
+	if !k.Valid() {
+		return "", fmt.Errorf("invalid kind %q (must be decision, pitfall, invariant, or dead_end)", raw)
+	}
+	return k, nil
+}
+
+func parseStatus(raw string) (memory.Status, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" || v == "all" {
+		return "", nil
+	}
+	st := memory.Status(v)
+	if !st.Valid() {
+		return "", fmt.Errorf("invalid status %q (must be active, superseded, archived, or all)", raw)
+	}
+	return st, nil
+}
+
+func parseRelation(raw string) (memory.Relation, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", errors.New("relation is required (supersedes|relates_to|depends_on|contradicts|derived_from)")
+	}
+	rel := memory.Relation(v)
+	if !rel.Valid() {
+		return "", fmt.Errorf("invalid relation %q (must be supersedes, relates_to, depends_on, contradicts, or derived_from)", raw)
+	}
+	return rel, nil
+}
+
 func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, args Args) (*mcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(args.Action))
@@ -247,13 +371,22 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			return errResult("action is required (prime, recall, timeline, batch_get, record, link, graph, check_diff, audit, verify, consolidate, doctor, list, get, supersede, archive, sync_push, sync_pull)"), nil, nil
 		}
 
-		workDir := cfg.DefaultWorkDir
-		dbOverride := cfg.DBOverride
-		if strings.TrimSpace(args.ProjectPath) != "" {
-			workDir = strings.TrimSpace(args.ProjectPath)
-			if cfg.DefaultWorkDir != "" && workDir != cfg.DefaultWorkDir {
-				dbOverride = ""
+		workDir, dbOverride, err := resolveTargetRepo(ctx, cfg, args.ProjectPath)
+		if err != nil {
+			return errResult(err.Error()), nil, nil
+		}
+
+		// Handle doctor via DoctorAt so fix=false never mutates permissions and corrupt DBs report cleanly.
+		if action == "doctor" {
+			rep, err := service.DoctorAt(ctx, workDir, dbOverride, args.Fix)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
 			}
+			raw, err := json.MarshalIndent(rep, "", "  ")
+			if err != nil {
+				return errResult(fmt.Sprintf("marshal doctor report: %v", err)), nil, nil
+			}
+			return textResult(string(raw)), nil, nil
 		}
 
 		svc, err := service.Open(ctx, workDir, dbOverride)
@@ -275,7 +408,11 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			if err != nil {
 				return errResult(err.Error()), nil, nil
 			}
-			asOf, err := parseFlexibleTime(args.AsOf)
+			kind, err := parseKind(args.Kind, false)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
+			asOf, err := parseFlexibleTime(args.AsOf, true)
 			if err != nil {
 				return errResult("invalid as_of timestamp: " + err.Error()), nil, nil
 			}
@@ -283,7 +420,7 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 				Paths:           args.Paths,
 				Symbols:         args.Symbols,
 				Query:           args.Query,
-				Kind:            memory.Kind(strings.TrimSpace(args.Kind)),
+				Kind:            kind,
 				DetailLevel:     level,
 				AsOf:            asOf,
 				MaxTokens:       args.MaxTokens,
@@ -297,11 +434,15 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			return textResult(service.FormatRecallMarkdown(out)), nil, nil
 
 		case "timeline":
-			since, err := parseFlexibleTime(args.Since)
+			kind, err := parseKind(args.Kind, false)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
+			since, err := parseFlexibleTime(args.Since, false)
 			if err != nil {
 				return errResult("invalid since timestamp: " + err.Error()), nil, nil
 			}
-			until, err := parseFlexibleTime(args.Until)
+			until, err := parseFlexibleTime(args.Until, true)
 			if err != nil {
 				return errResult("invalid until timestamp: " + err.Error()), nil, nil
 			}
@@ -310,7 +451,7 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 				Before:   args.Before,
 				After:    args.After,
 				Branch:   args.Branch,
-				Kind:     memory.Kind(strings.TrimSpace(args.Kind)),
+				Kind:     kind,
 				Since:    since,
 				Until:    until,
 				Limit:    args.Limit,
@@ -351,8 +492,12 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			return textResult(b.String()), nil, nil
 
 		case "record":
+			kind, err := parseKind(args.Kind, true)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
 			res, err := svc.Record(ctx, service.RecordInput{
-				Kind:         memory.Kind(strings.TrimSpace(args.Kind)),
+				Kind:         kind,
 				Summary:      args.Summary,
 				Detail:       args.Detail,
 				PathGlobs:    args.Paths,
@@ -386,7 +531,11 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			return textResult(b.String()), nil, nil
 
 		case "link":
-			edge, err := svc.Link(ctx, args.FromID, memory.Relation(strings.TrimSpace(args.Relation)), args.ToID, args.Note)
+			rel, err := parseRelation(args.Relation)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
+			edge, err := svc.Link(ctx, args.FromID, rel, args.ToID, args.Note)
 			if err != nil {
 				return errResult(err.Error()), nil, nil
 			}
@@ -451,21 +600,24 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			if err != nil {
 				return errResult(err.Error()), nil, nil
 			}
-			raw, _ := json.MarshalIndent(rep, "", "  ")
-			return textResult(string(raw)), nil, nil
-
-		case "doctor":
-			rep, err := svc.Doctor(ctx, args.Fix)
+			raw, err := json.MarshalIndent(rep, "", "  ")
 			if err != nil {
-				return errResult(err.Error()), nil, nil
+				return errResult(fmt.Sprintf("marshal consolidate report: %v", err)), nil, nil
 			}
-			raw, _ := json.MarshalIndent(rep, "", "  ")
 			return textResult(string(raw)), nil, nil
 
 		case "list":
+			kind, err := parseKind(args.Kind, false)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
+			status, err := parseStatus(args.Status)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
 			recs, err := svc.List(ctx, store.ListFilter{
-				Kind:   memory.Kind(strings.TrimSpace(args.Kind)),
-				Status: memory.Status(strings.TrimSpace(args.Status)),
+				Kind:   kind,
+				Status: status,
 				Branch: strings.TrimSpace(args.Branch),
 				Limit:  args.Limit,
 			})
@@ -492,7 +644,10 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			if err != nil {
 				return errResult(err.Error()), nil, nil
 			}
-			raw, _ := json.MarshalIndent(rec, "", "  ")
+			raw, err := json.MarshalIndent(rec, "", "  ")
+			if err != nil {
+				return errResult(fmt.Sprintf("marshal record: %v", err)), nil, nil
+			}
 			return textResult(string(raw)), nil, nil
 
 		case "supersede":
@@ -564,7 +719,7 @@ func formatAuditMarkdown(rep service.AuditReport) string {
 	return b.String()
 }
 
-func parseFlexibleTime(raw string) (time.Time, error) {
+func parseFlexibleTime(raw string, endOfDay bool) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}, nil
@@ -573,7 +728,11 @@ func parseFlexibleTime(raw string) (time.Time, error) {
 		return t, nil
 	}
 	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return t.UTC(), nil
+		t = t.UTC()
+		if endOfDay {
+			return t.Add(24*time.Hour - time.Nanosecond), nil
+		}
+		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("expected RFC3339 or YYYY-MM-DD, got %q", s)
 }
@@ -596,17 +755,18 @@ func errResult(msg string) *mcp.CallToolResult {
 }
 
 func shortSHA(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
+	runes := []rune(sha)
+	if len(runes) > 7 {
+		return string(runes[:7])
 	}
 	return sha
 }
 
-// argUnwrapMiddleware unwraps JSON-stringified params.arguments sent by quirky MCP hosts.
+// argUnwrapMiddleware unwraps JSON-stringified params.arguments objects sent by quirky MCP hosts.
 func argUnwrapMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if method == "tools/call" {
-			if p, ok := req.GetParams().(*mcp.CallToolParamsRaw); ok {
+		if method == "tools/call" && req != nil {
+			if p, ok := req.GetParams().(*mcp.CallToolParamsRaw); ok && p != nil {
 				if unwrapped, depth := unwrapArgString(p.Arguments); depth > 0 {
 					p.Arguments = unwrapped
 				}
@@ -630,6 +790,10 @@ func unwrapArgString(raw json.RawMessage) (json.RawMessage, int) {
 		}
 		cur = json.RawMessage(inner)
 		depth++
+	}
+	// Only unwrap when the resulting JSON value is a JSON object (`{...}`).
+	if depth == 0 || len(cur) == 0 || cur[0] != '{' {
+		return raw, 0
 	}
 	return cur, depth
 }

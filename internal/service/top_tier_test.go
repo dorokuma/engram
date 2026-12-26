@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dorokuma/engram/internal/memory"
 )
@@ -146,8 +147,9 @@ func VerifyToken(raw string, strict bool) error {
 		t.Fatalf("SyncLedgerPull expected 2 records + 1 edge, got %+v err=%v", pullSt, err)
 	}
 
-	// 8. Consolidate detects near-duplicate active records and supersedes older when apply=true.
-	_, err = svc.Record(ctx, RecordInput{
+	// 8. Consolidate detects strictly-newer near-duplicate active records and supersedes older when apply=true.
+	time.Sleep(1100 * time.Millisecond)
+	r3, err := svc.Record(ctx, RecordInput{
 		Kind:      memory.KindInvariant,
 		Summary:   "VerifyToken must always run constant-time HMAC verification check",
 		Detail:    "Never compare token digests using == because it exposes timing side channels to remote attackers.",
@@ -158,12 +160,16 @@ func VerifyToken(raw string, strict bool) error {
 		t.Fatalf("record near-dup: %v", err)
 	}
 	consDry, err := svc.Consolidate(ctx, false)
-	if err != nil || len(consDry.DuplicatePairs) == 0 {
-		t.Fatalf("expected Consolidate dry-run to find near-duplicate pair, got %+v err=%v", consDry, err)
+	if err != nil || len(consDry.DuplicatePairs) != 1 || consDry.DuplicatePairs[0].OlderID != r1.Record.ID || consDry.DuplicatePairs[0].NewerID != r3.Record.ID {
+		t.Fatalf("expected Consolidate dry-run to pair older %s -> newer %s, got %+v err=%v", r1.Record.ID, r3.Record.ID, consDry, err)
 	}
 	consApply, err := svc.Consolidate(ctx, true)
-	if err != nil || consApply.SupersededCount < 1 {
+	if err != nil || consApply.SupersededCount != 1 {
 		t.Fatalf("expected Consolidate apply to supersede older duplicate, got %+v err=%v", consApply, err)
+	}
+	oldAfter, err := svc.Get(ctx, r1.Record.ID)
+	if err != nil || oldAfter.Status != memory.StatusSuperseded || oldAfter.SupersededBy != r3.Record.ID {
+		t.Fatalf("expected %s superseded by %s, got %+v err=%v", r1.Record.ID, r3.Record.ID, oldAfter, err)
 	}
 
 	// 9. Doctor reports healthy after --fix.
