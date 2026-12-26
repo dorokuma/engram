@@ -1,20 +1,16 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/dorokuma/engram/internal/cli"
 )
 
-const version = "0.1.0-dev"
-
 func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "version") {
-		fmt.Printf("engram %s\n", version)
-		return
-	}
-	fmt.Fprintf(os.Stderr, "engram %s — Git-native living memory engine for coding agents\n", version)
-	fmt.Fprintln(os.Stderr, "Usage: engram <init|record|recall|audit|mcp|version>")
-	if len(os.Args) <= 1 {
-		os.Exit(2)
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(cli.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
