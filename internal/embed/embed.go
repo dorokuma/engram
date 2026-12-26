@@ -8,21 +8,49 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
 
-const DefaultLocalDims = 256
+const (
+	DefaultLocalDims      = 256
+	maxEmbedResponseBytes = 8 << 20
+)
 
 // Embedder converts text into an L2-normalized dense float32 vector.
 type Embedder interface {
 	Name() string
 	Dims() int
 	Embed(ctx context.Context, text string) ([]float32, error)
+}
+
+// ModelAwareEmbedder is implemented by embedders whose producing model name can vary per call
+// (for example, FallbackEmbedder switching between Primary and Fallback).
+type ModelAwareEmbedder interface {
+	Embedder
+	EmbedWithModel(ctx context.Context, text string) (vec []float32, model string, err error)
+}
+
+// EmbedWithModel embeds text with e and returns both the vector and the actual model name
+// that produced it, avoiding vector model misattribution during fallback.
+func EmbedWithModel(ctx context.Context, e Embedder, text string) ([]float32, string, error) {
+	if e == nil {
+		return nil, "", errors.New("embedder is nil")
+	}
+	if ma, ok := e.(ModelAwareEmbedder); ok {
+		return ma.EmbedWithModel(ctx, text)
+	}
+	vec, err := e.Embed(ctx, text)
+	if err != nil {
+		return nil, "", err
+	}
+	return vec, e.Name(), nil
 }
 
 // LocalHashEmbedder is a zero-dependency deterministic feature-hashing embedder
@@ -59,6 +87,14 @@ func (e *LocalHashEmbedder) Embed(_ context.Context, text string) ([]float32, er
 	}
 	NormalizeInPlace(vec)
 	return vec, nil
+}
+
+func (e *LocalHashEmbedder) EmbedWithModel(ctx context.Context, text string) ([]float32, string, error) {
+	vec, err := e.Embed(ctx, text)
+	if err != nil {
+		return nil, "", err
+	}
+	return vec, e.Name(), nil
 }
 
 type weightedFeature struct {
@@ -175,22 +211,32 @@ func hashFeature(key string, dims int) (int, float64) {
 	return idx, sign
 }
 
-// NormalizeInPlace L2-normalizes v in place. Zero vectors remain zero.
+// NormalizeInPlace L2-normalizes v in place using float64 accumulation and scaling
+// so subnormal or large finite float32 values cannot overflow to Inf/NaN.
+// Zero vectors remain zero; vectors containing NaN/Inf are zeroed.
 func NormalizeInPlace(v []float32) {
 	var sum float64
 	for _, x := range v {
-		sum += float64(x) * float64(x)
+		fx := float64(x)
+		if math.IsNaN(fx) || math.IsInf(fx, 0) {
+			for i := range v {
+				v[i] = 0
+			}
+			return
+		}
+		sum += fx * fx
 	}
-	if sum <= 0 {
+	if sum <= 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
 		return
 	}
-	inv := float32(1.0 / math.Sqrt(sum))
-	for i := range v {
-		v[i] *= inv
+	norm := math.Sqrt(sum)
+	for i, x := range v {
+		v[i] = float32(float64(x) / norm)
 	}
 }
 
-// CosineSimilarity computes cosine similarity between two equal-length L2-normalized vectors.
+// CosineSimilarity computes cosine similarity between two equal-length vectors.
+// Returns 0 for mismatched, empty, zero, or non-finite inputs.
 func CosineSimilarity(a, b []float32) float64 {
 	if len(a) == 0 || len(a) != len(b) {
 		return 0
@@ -198,14 +244,27 @@ func CosineSimilarity(a, b []float32) float64 {
 	var dot, na, nb float64
 	for i := range a {
 		fa, fb := float64(a[i]), float64(b[i])
+		if math.IsNaN(fa) || math.IsInf(fa, 0) || math.IsNaN(fb) || math.IsInf(fb, 0) {
+			return 0
+		}
 		dot += fa * fb
 		na += fa * fa
 		nb += fb * fb
 	}
-	if na <= 0 || nb <= 0 {
+	if na <= 0 || nb <= 0 || math.IsNaN(na) || math.IsInf(na, 0) || math.IsNaN(nb) || math.IsInf(nb, 0) {
 		return 0
 	}
-	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+	res := dot / (math.Sqrt(na) * math.Sqrt(nb))
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return 0
+	}
+	if res > 1 {
+		return 1
+	}
+	if res < -1 {
+		return -1
+	}
+	return res
 }
 
 // PackFloat32 encodes a float32 slice into compact little-endian bytes for SQLite BLOB storage.
@@ -217,7 +276,7 @@ func PackFloat32(v []float32) []byte {
 	return buf
 }
 
-// UnpackFloat32 decodes a little-endian BLOB back into a float32 slice.
+// UnpackFloat32 decodes a little-endian BLOB back into a finite float32 slice.
 func UnpackFloat32(raw []byte) ([]float32, error) {
 	if len(raw)%4 != 0 {
 		return nil, errors.New("invalid vector blob length")
@@ -225,7 +284,11 @@ func UnpackFloat32(raw []byte) ([]float32, error) {
 	n := len(raw) / 4
 	out := make([]float32, n)
 	for i := 0; i < n; i++ {
-		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
+		val := math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
+		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
+			return nil, errors.New("vector blob contains non-finite float32")
+		}
+		out[i] = val
 	}
 	return out, nil
 }
@@ -236,7 +299,7 @@ type HTTPEmbedder struct {
 	APIKey   string
 	Model    string
 	Client   *http.Client
-	dims     int
+	dims     atomic.Int64
 }
 
 func (e *HTTPEmbedder) Name() string {
@@ -244,7 +307,7 @@ func (e *HTTPEmbedder) Name() string {
 }
 
 func (e *HTTPEmbedder) Dims() int {
-	return e.dims
+	return int(e.dims.Load())
 }
 
 func (e *HTTPEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
@@ -278,21 +341,56 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, text string) ([]float32, error
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("embedding endpoint HTTP %d", resp.StatusCode)
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxEmbedResponseBytes {
+		return nil, fmt.Errorf("embedding response exceeds %d byte limit", maxEmbedResponseBytes)
+	}
 	var parsed struct {
 		Data []struct {
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
 	}
 	if len(parsed.Data) == 0 || len(parsed.Data[0].Embedding) == 0 {
 		return nil, errors.New("embedding response contained no vectors")
 	}
 	vec := parsed.Data[0].Embedding
-	e.dims = len(vec)
+	var sum float64
+	for _, x := range vec {
+		fx := float64(x)
+		if math.IsNaN(fx) || math.IsInf(fx, 0) {
+			return nil, errors.New("embedding vector contains non-finite value")
+		}
+		sum += fx * fx
+	}
+	if sum <= 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return nil, errors.New("embedding response contained zero vector")
+	}
+	gotDims := int64(len(vec))
+	if prev := e.dims.Load(); prev == 0 {
+		if !e.dims.CompareAndSwap(0, gotDims) {
+			if cur := e.dims.Load(); cur != gotDims {
+				return nil, fmt.Errorf("embedding dimension mismatch: got %d, expected %d", gotDims, cur)
+			}
+		}
+	} else if prev != gotDims {
+		return nil, fmt.Errorf("embedding dimension mismatch: got %d, expected %d", gotDims, prev)
+	}
 	NormalizeInPlace(vec)
 	return vec, nil
+}
+
+func (e *HTTPEmbedder) EmbedWithModel(ctx context.Context, text string) ([]float32, string, error) {
+	vec, err := e.Embed(ctx, text)
+	if err != nil {
+		return nil, "", err
+	}
+	return vec, e.Name(), nil
 }
 
 // FallbackEmbedder wraps a primary remote embedder with an offline local fallback.
@@ -305,23 +403,37 @@ func (f *FallbackEmbedder) Name() string {
 	if f.Primary != nil {
 		return f.Primary.Name()
 	}
-	return f.Fallback.Name()
+	if f.Fallback != nil {
+		return f.Fallback.Name()
+	}
+	return ""
 }
 
 func (f *FallbackEmbedder) Dims() int {
 	if f.Primary != nil && f.Primary.Dims() > 0 {
 		return f.Primary.Dims()
 	}
-	return f.Fallback.Dims()
+	if f.Fallback != nil {
+		return f.Fallback.Dims()
+	}
+	return 0
 }
 
 func (f *FallbackEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+	vec, _, err := f.EmbedWithModel(ctx, text)
+	return vec, err
+}
+
+func (f *FallbackEmbedder) EmbedWithModel(ctx context.Context, text string) ([]float32, string, error) {
 	if f.Primary != nil {
-		if vec, err := f.Primary.Embed(ctx, text); err == nil && len(vec) > 0 {
-			return vec, nil
+		if vec, model, err := EmbedWithModel(ctx, f.Primary, text); err == nil && len(vec) > 0 {
+			return vec, model, nil
 		}
 	}
-	return f.Fallback.Embed(ctx, text)
+	if f.Fallback == nil {
+		return nil, "", errors.New("no fallback embedder configured")
+	}
+	return EmbedWithModel(ctx, f.Fallback, text)
 }
 
 // FromEnv constructs the default embedder. If ENGRAM_EMBED_URL is set, uses OpenAI-compatible HTTP
