@@ -57,7 +57,7 @@ func TestSchemaV1ToV2MigrationZeroLoss(t *testing.T) {
 	defer st.Close()
 
 	rep, err := st.CheckIntegrity(ctx, "r1", "")
-	if err != nil || !rep.SQLiteIntegrityOK || rep.SchemaVersion != "2" || !rep.FTSInSync {
+	if err != nil || !rep.SQLiteIntegrityOK || rep.SchemaVersion != "3" || !rep.FTSInSync {
 		t.Fatalf("unexpected migrated integrity report: %+v err=%v", rep, err)
 	}
 	// Bi-temporal point-in-time query on Dec 3 must return mem_old (valid Dec 1..Dec 5) and NOT mem_new!
