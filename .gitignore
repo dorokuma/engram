@@ -1,0 +1,7 @@
+*.bak*
+/dist/
+/engram
+.agents/notes/
+*.db
+*.db-shm
+*.db-wal
