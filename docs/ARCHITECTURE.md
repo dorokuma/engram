@@ -1,56 +1,38 @@
-# Engram Architecture & Roadmap
+# Engram Architecture (v0.2)
 
-## 1. Problem Statement
+## 1. Design Philosophy: Uniting the Best of 2026 Coding-Agent Memory Paradigms
 
-Modern software development involves multiple autonomous agents operating asynchronously across branches and worktrees. Existing memory solutions fail in three ways:
-1. **Unanchored Vector Blobs**: Generic RAG stores chat snippets without knowing which Git branch, commit, or file version they apply to—polluting agents with obsolete facts.
-2. **Static Markdown Rot**: Manual instruction files grow unboundedly, burning context tokens on irrelevant directories while going stale silently.
-3. **Single-Tool Lock-in**: Session transcript recall tools only remember history inside a single vendor's session ID rather than sharing institutional codebase memory across tools.
+Engram synthesizes proven mechanisms from leading agent memory systems into a single zero-CGO Go binary (`<20 MB`, sub-30 ms local queries, zero external database or daemon dependencies):
 
-## 2. Core Data Model
+1. **Git-Native & Worktree-Shared (`Beads` / Git-first paradigm)**:
+   - Shared SQLite WAL database under `<git-common-dir>/engram/engram.db` (`0700`/`0600`) so all linked `.wt` worktrees share institutional memory safely under cross-process `flock` initialization + busy retries.
+   - Dual zero-conflict Git sync: default `refs/notes/engram` (zero code-diff pollution) and optional repo-tracked `.engram/ledger.jsonl` (with `merge=union` support), both LWW-convergent and including graph edges.
+2. **4-Channel Reciprocal Rank Fusion (`RRF`, `k=60`)**:
+   - **Path + Symbol Structural Channel**: `doublestar` glob specificity + exact symbol match.
+   - **Sparse Lexical Channel**: SQLite FTS5 BM25 + CJK unigram/bigram exact overlap.
+   - **Dense Vector Channel**: Pure-Go packed float32 BLOB table (`record_vectors`) powered offline by a deterministic 256-dim subword/camelCase/CJK feature-hashing embedder, automatically upgrading to any OpenAI/Ollama `/v1/embeddings` endpoint when `ENGRAM_EMBED_URL` is configured (with graceful offline fallback).
+   - **Graph Proximity Channel**: 1-hop boost across active typed `record_edges`.
+3. **3-Layer Progressive Disclosure (`claude-mem` paradigm)**:
+   - `prime` / `recall --detail index` (~15–20 tokens/record) $\rightarrow$ `timeline` chronological neighborhood $\rightarrow$ `batch_get` / `show id1 id2` full hydration + edges. Cuts prompt context overhead by 4x–10x.
+4. **Bi-Temporal Knowledge Graph (`Zep / Graphiti` paradigm)**:
+   - Non-destructive invalidation via `valid_from`/`valid_to`, point-in-time historical queries (`--as-of`), typed directed edges (`supersedes`, `relates_to`, `depends_on`, `contradicts`, `derived_from`), write-time overlap/conflict detection, and access reinforcement.
+5. **Pure-Go AST & Multi-Language Symbol Drift (`codebase-memory-mcp` paradigm without CGO)**:
+   - Uses Go stdlib `go/parser` + `go/ast` to hash canonical declaration signatures (immune to body-only edits, catches signature mutations and renamed/deleted symbols), plus lightweight declaration extractors for TypeScript/JavaScript, Python, Rust, and Shell.
+6. **PR / Pre-Commit Architectural Guard & Agent Hooks**:
+   - `engram check-diff [--staged | --base main] [--strict-invariants]` extracts changed files and diff-touched symbols to surface governing `invariant` and `pitfall` rules automatically.
+   - `engram hook agent <claude|agy|cursor|codex|git>` emits safe non-invasive lifecycle hook configurations (`SessionStart` / `PreCompact` / `post-commit`).
+7. **Deterministic Secret Firewall**:
+   - Guards `record`, `link`, `export`, `import`, `sync`, and `doctor`: PEM private keys are unconditionally blocked; high-confidence provider tokens are never bypassed by placeholder heuristics.
 
-Every `Record` in Engram is an immutable or versioned engineering fact anchored to Git topology:
+## 2. Schema v2 (Zero-Loss Auto-Migration from v1)
 
-- **Kind**:
-  - `decision` (ADR): Why approach B was chosen over A, trade-offs, and constraints.
-  - `pitfall`: Root cause and prevention rule from a real bugfix or incident.
-  - `invariant`: Implicit module/concurrency/security contract that future edits must preserve.
-  - `dead_end`: Failed trial path on the active branch so new agent sessions do not repeat it.
-- **Anchors**:
-  - `repo_id`: Canonical repository fingerprint.
-  - `commit_sha` & `branch_hint`: Git provenance when recorded.
-  - `path_globs` & `symbols`: Affected directories, files, or symbol names.
-- **Lifecycle & Freshness**:
-  - `status`: `active` | `superseded` | `archived`.
-  - **Git Drift Score**: Computed incrementally via `git rev-list` / `git diff --stat` between `commit_sha` and `HEAD` on anchored `path_globs`. High file churn marks an entry `needs_verification` instead of asserting stale rules blindly.
+- `records`: Core bi-temporal memory entities (`id`, `repo_id`, `kind`, `status`, `summary`, `detail`, `commit_sha`, `branch_hint`, `path_globs_json`, `symbols_json`, `symbol_anchors_json`, `tags_json`, `superseded_by`, `confidence`, `access_count`, `last_recalled_at`, `valid_from`, `valid_to`, `created_at`, `updated_at`).
+- `records_fts`: SQLite FTS5 (`unicode61`) virtual table synchronized atomically and repairable via `engram doctor --fix`.
+- `record_edges`: Bi-temporal directed relationship graph.
+- `record_vectors`: Pure-Go packed little-endian float32 L2-normalized embedding BLOBs keyed by `(record_id, model)`.
 
-## 3. Storage & Sync Topology
+## 3. MCP Protocol Surface (Zero Tool Bloat)
 
-- **Local Engine**: Per-repo SQLite WAL database (`.git/engram/engram.db`, mode `0700`) powered by `modernc.org/sqlite` with FTS5 lexical BM25 + optional lightweight embedding vectors.
-- **Git-Syncable Ledger (Optional Team Mode)**: Append-only, redacted JSONL ledger stored under a dedicated Git notes ref (`refs/notes/engram`) or `.engram/ledger.jsonl` so memories travel cleanly with `git push`/`git fetch` without cluttering code diffs.
-- **Redaction Guard**: Pre-write pipeline scans for API keys, PEM blocks, Bearer tokens, high-entropy secrets, and private URLs before SQLite or JSONL persistence.
-
-## 4. Interfaces
-
-### CLI (`engram`)
-- `engram init`: Initialize `.git/engram` store and optional Git hooks.
-- `engram record --kind <decision|pitfall|invariant|dead_end> --paths <glob> ...`: Record a structured memory anchored to `HEAD`.
-- `engram recall [--paths <files...>] [--query <text>] [--budget <tokens>]`: Retrieve ranked, deduplicated memories for the current working tree / staged diff.
-- `engram audit`: Check anchored memories against `HEAD` file churn and surface stale entries.
-- `engram mcp`: Start stdio MCP server.
-
-### MCP Tool Contract (Minimal Token Footprint)
-Single multiplexed tool `engram` (or two lean tools `engram_recall` + `engram_record`) to avoid schema bloat:
-- `recall`: Takes `paths[]`, `query`, and `max_tokens` (default `1200`), returning compact Markdown cards annotated with anchor commit freshness.
-- `record`: Validates redaction rules, attaches current `HEAD` + active worktree branch, and persists atomically.
-
-## 5. Phased Roadmap
-
-- **Phase 1 (v0.1 — Core Store & CLI + MCP MVP)**:
-  - Pure-Go SQLite FTS5 store, secret redaction firewall, Git `HEAD`/path anchoring, `engram record/recall/mcp`, deterministic unit & integration suite.
-- **Phase 2 (v0.2 — Git Drift & Worktree Awareness)**:
-  - Automatic `git diff` churn scoring, `.wt` worktree lineage inheritance, dead-end branch scoping (auto-expire `dead_end` records once feature branch merges).
-- **Phase 3 (v0.3 — Automated Extraction & Hooks)**:
-  - Git commit/PR/diff distiller and agent post-task hook to propose structured `pitfall`/`decision` drafts automatically.
-- **Phase 4 (v1.0 — Git Notes Sync & Hybrid Graph Ranking)**:
-  - Conflict-free `refs/notes/engram` sync across machines/teams + symbol-level coupling with AST/codegraph metadata.
+- **Single Tool**: `engram(action=...)` covering 18 actions + `argUnwrapMiddleware`.
+- **Native MCP Resources**: `engram://prime`, `engram://status`, `engram://audit`.
+- **Native MCP Prompts**: `review-diff`, `capture-learning`.
