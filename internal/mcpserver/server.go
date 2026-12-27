@@ -37,7 +37,7 @@ Use the single tool 'engram' with action= and progressive disclosure to minimize
 // Args defines the unified parameter contract for the single multiplexed 'engram' MCP tool.
 type Args struct {
 	Action               string   `json:"action" jsonschema:"Operation: prime, recall, timeline, batch_get, record, link, graph, check_diff, audit, verify, consolidate, doctor, list, get, supersede, archive, sync_push, sync_pull"`
-	ProjectPath          string   `json:"project_path,omitempty" jsonschema:"Optional absolute path inside a Git repository or worktree. Defaults to server startup directory."`
+	ProjectPath          string   `json:"project_path,omitempty" jsonschema:"Optional absolute path inside a Git repository or worktree. Defaults to server startup directory. Required when connected via a multi-repo MCP hub (pass the target repo or .wt worktree absolute path)."`
 	Kind                 string   `json:"kind,omitempty" jsonschema:"Memory kind: decision, pitfall, invariant, or dead_end"`
 	Status               string   `json:"status,omitempty" jsonschema:"Filter status for list: active, superseded, archived, or all"`
 	DetailLevel          string   `json:"detail_level,omitempty" jsonschema:"Progressive disclosure tier for recall: index, summary (default), or full"`
@@ -83,11 +83,53 @@ type Config struct {
 	DefaultWorkDir        string
 	DBOverride            string
 	RestrictToDefaultRepo bool
+	// AllowedRoots lists absolute directories confining every resolved target repository:
+	// both its WorktreeRoot and its Git CommonDir (plus any existing engram store path) must
+	// stay inside at least one root. NewServer pins these roots once at startup (trimmed,
+	// deduplicated, EvalSymlinks-resolved) so re-pointing a root symlink at runtime cannot
+	// widen the sandbox.
+	AllowedRoots []string
+	// RequireProjectPath forbids a tool call that omits project_path from falling back to
+	// DefaultWorkDir / os.Getwd(). It constrains tool calls only: MCP resources have no
+	// project_path argument and are always bound to the boundary-checked DefaultWorkDir.
+	RequireProjectPath bool
+
+	// normalized marks AllowedRoots as already pinned by normalizeConfig at startup.
+	normalized bool
+}
+
+// normalizeConfig pins the allow-list once at startup: entries are trimmed, deduplicated, and
+// resolved through EvalSymlinks, so a later re-point of a root symlink can never widen the
+// sandbox of a long-lived server process.
+func normalizeConfig(cfg Config) Config {
+	cfg.DefaultWorkDir = strings.TrimSpace(cfg.DefaultWorkDir)
+	cfg.DBOverride = strings.TrimSpace(cfg.DBOverride)
+	cfg.AllowedRoots = canonicalAllowedRoots(cfg.AllowedRoots)
+	cfg.normalized = true
+	return cfg
+}
+
+// allowedRoots returns the canonical allow-list. Configs built by NewServer are pinned once at
+// startup; raw Config values (e.g. tests calling the resolvers directly) are canonicalized on
+// demand so both paths read one consistent list.
+func (c Config) allowedRoots() []string {
+	if c.normalized {
+		return c.AllowedRoots
+	}
+	return canonicalAllowedRoots(c.AllowedRoots)
+}
+
+// forbidsGetwd reports whether the config must never implicitly fall back to the working
+// directory of the (possibly long-lived, multi-repo) MCP server process.
+func (c Config) forbidsGetwd() bool {
+	return c.RequireProjectPath || c.RestrictToDefaultRepo ||
+		(len(c.allowedRoots()) > 0 && strings.TrimSpace(c.DefaultWorkDir) == "")
 }
 
 // NewServer builds an official MCP server exposing the single multiplexed 'engram' tool,
 // live MCP resources, and workflow prompts.
 func NewServer(cfg Config) *mcp.Server {
+	cfg = normalizeConfig(cfg)
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "engram",
 		Version: Version,
@@ -117,6 +159,23 @@ func RunStdio(ctx context.Context, cfg Config) error {
 }
 
 func openResourceService(ctx context.Context, cfg Config, uri string) (*service.Service, error) {
+	// Multi-repo / strict modes without a pinned default repo must never fall back to
+	// os.Getwd(): the hub process cwd is unrelated to the caller's worktree.
+	//
+	// Resources carry no project_path argument, so they are always bound to the
+	// DefaultWorkDir validated here; RequireProjectPath governs tool calls only and never
+	// relaxes this boundary.
+	defaultWorkDir := strings.TrimSpace(cfg.DefaultWorkDir)
+	if defaultWorkDir == "" && (cfg.RequireProjectPath || cfg.RestrictToDefaultRepo || len(cfg.allowedRoots()) > 0) {
+		return nil, mcp.ResourceNotFoundError(uri)
+	}
+	if defaultWorkDir != "" {
+		// A boundary violation surfaces as ResourceNotFound so neither the outside store path
+		// nor its records leak through the resource body or the error text.
+		if err := checkDefaultRepoBoundary(ctx, cfg, canonicalDirPath(defaultWorkDir)); err != nil {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+	}
 	svc, err := service.Open(ctx, cfg.DefaultWorkDir, cfg.DBOverride)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -286,22 +345,141 @@ func canonicalDirPath(dir string) string {
 	return clean
 }
 
+func canonicalAllowedRoots(roots []string) []string {
+	out := make([]string, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for _, r := range roots {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		resolved := canonicalDirPath(trimmed)
+		if _, dup := seen[resolved]; dup {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		out = append(out, resolved)
+	}
+	return out
+}
+
+// pathWithinRoot reports whether target lies inside root (or equals it) using strict
+// path-separator boundaries, so "/a/bc" never matches root "/a/b".
+func pathWithinRoot(root, target string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func withinAnyAllowedRoot(roots []string, target string) bool {
+	for _, root := range roots {
+		if pathWithinRoot(root, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// RepoWithinAllowedRoots reports whether the discovered repository topology (both the worktree
+// root and the Git CommonDir) stays inside at least one canonical allowed root. It is exported
+// so the CLI can apply the identical predicate when validating --repo against --allowed-roots
+// at startup.
+func RepoWithinAllowedRoots(roots []string, info gitctx.RepoInfo) bool {
+	if len(roots) == 0 || strings.TrimSpace(info.WorktreeRoot) == "" || strings.TrimSpace(info.CommonDir) == "" {
+		return false
+	}
+	return withinAnyAllowedRoot(roots, canonicalDirPath(info.WorktreeRoot)) &&
+		withinAnyAllowedRoot(roots, canonicalDirPath(info.CommonDir))
+}
+
+// checkAllowedRootsTarget enforces the allow-list boundary for a discovered repository: the
+// worktree root and the Git CommonDir must both stay inside one allowed root, and any already
+// existing <commonDir>/engram directory or SQLite store file must be a real (non-symlink) path
+// that also resolves inside the allow-list. Without the store checks a symlinked
+// <commonDir>/engram could still chmod/open a database located outside the sandbox.
+func checkAllowedRootsTarget(roots []string, info gitctx.RepoInfo, label string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	if !RepoWithinAllowedRoots(roots, info) {
+		return fmt.Errorf("%s escapes configured allowed roots", label)
+	}
+	for _, p := range []string{filepath.Join(info.CommonDir, "engram"), info.StorePath()} {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("%s escapes configured allowed roots", label)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s escapes configured allowed roots", label)
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil || !withinAnyAllowedRoot(roots, canonicalDirPath(real)) {
+			return fmt.Errorf("%s escapes configured allowed roots", label)
+		}
+	}
+	return nil
+}
+
+// checkDefaultRepoBoundary applies the explicit project_path boundary to the pinned default
+// repository, so a tool call omitting project_path and every MCP resource (which has no
+// project_path argument) stay confined to the same sandbox. It is a no-op in legacy mode
+// where neither AllowedRoots nor RestrictToDefaultRepo is configured.
+func checkDefaultRepoBoundary(ctx context.Context, cfg Config, defaultWorkDir string) error {
+	allowedRoots := cfg.allowedRoots()
+	if !cfg.RestrictToDefaultRepo && len(allowedRoots) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(defaultWorkDir) == "" {
+		return errors.New("pinned default repository is not a valid git repository")
+	}
+	info, err := gitctx.Discover(ctx, strings.TrimSpace(defaultWorkDir))
+	if err == nil && strings.TrimSpace(info.CommonDir) == "" {
+		err = errors.New("git common dir could not be resolved")
+	}
+	if err != nil {
+		if cfg.RestrictToDefaultRepo {
+			return errors.New("pinned default repository is not a valid git repository")
+		}
+		return fmt.Errorf("default repository is not a valid git repository: %v", err)
+	}
+	return checkAllowedRootsTarget(allowedRoots, info, "default repository")
+}
+
 // resolveTargetRepo validates project_path, resolves canonical Git CommonDir identities,
-// enforces RestrictToDefaultRepo when enabled, and isolates DBOverride strictly to the default repo.
+// enforces RestrictToDefaultRepo / AllowedRoots when enabled, and isolates DBOverride strictly
+// to the default repo. os.Getwd() is only consulted in legacy unconstrained mode.
 func resolveTargetRepo(ctx context.Context, cfg Config, projectPath string) (workDir, dbOverride string, err error) {
 	defaultWorkDir := strings.TrimSpace(cfg.DefaultWorkDir)
-	if defaultWorkDir == "" {
+	if defaultWorkDir == "" && !cfg.forbidsGetwd() {
 		wd, wdErr := os.Getwd()
 		if wdErr != nil {
 			return "", "", fmt.Errorf("resolve working directory: %w", wdErr)
 		}
 		defaultWorkDir = wd
 	}
-	defaultWorkDir = canonicalDirPath(defaultWorkDir)
+	if defaultWorkDir != "" {
+		defaultWorkDir = canonicalDirPath(defaultWorkDir)
+	}
 	dbOverride = strings.TrimSpace(cfg.DBOverride)
 
 	trimmedPP := strings.TrimSpace(projectPath)
 	if trimmedPP == "" {
+		if cfg.RequireProjectPath || defaultWorkDir == "" {
+			return "", "", errors.New("project_path is required (pass an absolute Git repository or worktree path)")
+		}
+		// Omitting project_path must not widen the sandbox: the default repository goes
+		// through the same AllowedRoots / RestrictToDefaultRepo checks as an explicit path.
+		if err := checkDefaultRepoBoundary(ctx, cfg, defaultWorkDir); err != nil {
+			return "", "", err
+		}
 		return defaultWorkDir, dbOverride, nil
 	}
 	if !filepath.IsAbs(trimmedPP) {
@@ -313,7 +491,21 @@ func resolveTargetRepo(ctx context.Context, cfg Config, projectPath string) (wor
 	if targetErr != nil {
 		return "", "", fmt.Errorf("open engram repo: %w", targetErr)
 	}
-	defaultInfo, defaultErr := gitctx.Discover(ctx, defaultWorkDir)
+
+	// Both the worktree root AND the Git CommonDir (plus any existing engram store path) must
+	// stay inside the allow-list: a forged in-root .git file pointing at an outside gitdir or
+	// a symlinked <commonDir>/engram would otherwise escape.
+	if err := checkAllowedRootsTarget(cfg.allowedRoots(), targetInfo, fmt.Sprintf("project_path %q", trimmedPP)); err != nil {
+		return "", "", err
+	}
+
+	defaultInfo, defaultErr := gitctx.RepoInfo{}, errors.New("no default repository configured")
+	if defaultWorkDir != "" {
+		defaultInfo, defaultErr = gitctx.Discover(ctx, defaultWorkDir)
+	}
+	if cfg.RestrictToDefaultRepo && (defaultErr != nil || defaultInfo.CommonDir == "") {
+		return "", "", errors.New("pinned default repository is not a valid git repository")
+	}
 	sameRepo := defaultErr == nil && defaultInfo.CommonDir != "" && targetInfo.CommonDir == defaultInfo.CommonDir
 
 	if cfg.RestrictToDefaultRepo && !sameRepo {

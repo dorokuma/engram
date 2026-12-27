@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/dorokuma/engram/internal/service"
+	"github.com/dorokuma/engram/internal/store"
 )
 
 func connectMCP(t *testing.T, cfg Config) *mcp.ClientSession {
@@ -203,6 +204,364 @@ func TestHardeningMCPResourcesNotFoundAndUnknownCount(t *testing.T) {
 	}
 	if statusPayload["active"] != float64(2) || statusPayload["unknown"] != float64(2) {
 		t.Fatalf("expected active=2 and unknown=2 in engram://status, got %+v", statusPayload)
+	}
+}
+
+func initGitRepoAt(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "internal", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "internal", "api", "handler.go"), []byte("package api\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "-A")
+	run("commit", "-m", "chore: init")
+	return dir
+}
+
+// 5. [WP2 probe 5] Multi-repo allow-list + RequireProjectPath never falls back to os.Getwd(),
+// rejects out-of-root repos and forged in-root .git gitdir escapes, and isolates allowed repos.
+func TestHardeningMCPAllowedRootsAndNoGetwdFallback(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	repoA := initGitRepoAt(t, filepath.Join(workspace, "repoA"))
+	repoB := initGitRepoAt(t, filepath.Join(workspace, "repoB"))
+	outside := initGitRepoAt(t, filepath.Join(t.TempDir(), "outsideRepo"))
+
+	// Seed repoA so an implicit os.Getwd() fallback would be observable.
+	legacySess := connectMCP(t, Config{DefaultWorkDir: repoA})
+	if r := callEngram(t, legacySess, map[string]any{
+		"action": "record", "kind": "invariant", "summary": "REPO_A_SENTINEL", "paths": []string{"internal/api/**"},
+	}); r.IsError {
+		t.Fatalf("seed repoA failed: %s", extractText(r))
+	}
+
+	addWorktree := func(repo, path, branch string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("git", "-C", repo, "worktree", "add", path, "-b", branch)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git worktree add %s: %v\n%s", path, err, string(out))
+		}
+	}
+	// Allowed worktree lives inside the allow-list (real /root/workspace/.wt topology).
+	wtB := filepath.Join(workspace, ".wt", "repoB", "feat-wt")
+	addWorktree(repoB, wtB, "feat-wt")
+	// Same repo, but the worktree path itself escapes the allow-list.
+	wtOutside := filepath.Join(t.TempDir(), "wt-repoB-outside")
+	addWorktree(repoB, wtOutside, "feat-wt-outside")
+
+	// Forged .git file inside the allow-list pointing at an outside gitdir.
+	forged := filepath.Join(workspace, "forged")
+	if err := os.MkdirAll(forged, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(forged, ".git"), []byte("gitdir: "+filepath.Join(outside, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The MCP hub process cwd is repoA: an implicit fallback would open repoA.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repoA); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	sess := connectMCP(t, Config{AllowedRoots: []string{workspace}, RequireProjectPath: true, DefaultWorkDir: ""})
+
+	// Empty project_path MUST be rejected and MUST NOT fall back to os.Getwd()==repoA.
+	emptyRes := callEngram(t, sess, map[string]any{"action": "list"})
+	if !emptyRes.IsError || !strings.Contains(extractText(emptyRes), "project_path is required") {
+		t.Fatalf("expected project_path requirement error, got err=%v text=%s", emptyRes.IsError, extractText(emptyRes))
+	}
+	if strings.Contains(extractText(emptyRes), "REPO_A_SENTINEL") {
+		t.Fatalf("empty project_path leaked repoA via os.Getwd() fallback: %s", extractText(emptyRes))
+	}
+
+	// Resources must not silently open the hub cwd either (no host path leak).
+	rr, resErr := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "engram://status"})
+	if resErr == nil {
+		t.Fatalf("expected engram://status to be ResourceNotFound without project_path, got %+v", rr)
+	}
+	if !strings.Contains(strings.ToLower(resErr.Error()), "not found") || strings.Contains(resErr.Error(), repoA) {
+		t.Fatalf("expected ResourceNotFound without host path leak, got %v", resErr)
+	}
+
+	// Out-of-root repo, in-root forged gitdir escape, and out-of-root worktree are all rejected.
+	for name, target := range map[string]string{
+		"outside-repo":     outside,
+		"forged-gitdir":    forged,
+		"outside-worktree": wtOutside,
+	} {
+		res := callEngram(t, sess, map[string]any{"action": "list", "project_path": target})
+		if !res.IsError || !strings.Contains(extractText(res), "escapes configured allowed roots") {
+			t.Fatalf("%s must be rejected by allowed roots, got err=%v text=%s", name, res.IsError, extractText(res))
+		}
+	}
+
+	// Allowed repoB and its in-root worktree share one store and stay isolated from repoA.
+	recB := callEngram(t, sess, map[string]any{
+		"action": "record", "project_path": repoB, "kind": "decision",
+		"summary": "REPO_B_ALLOWED", "paths": []string{"internal/api/**"},
+	})
+	if recB.IsError {
+		t.Fatalf("record in allowed repoB failed: %s", extractText(recB))
+	}
+	wtList := callEngram(t, sess, map[string]any{"action": "list", "project_path": wtB})
+	if wtList.IsError || !strings.Contains(extractText(wtList), "REPO_B_ALLOWED") {
+		t.Fatalf("expected repoB worktree to share CommonDir store, got err=%v text=%s", wtList.IsError, extractText(wtList))
+	}
+	if strings.Contains(extractText(wtList), "REPO_A_SENTINEL") {
+		t.Fatalf("repoB worktree leaked repoA records: %s", extractText(wtList))
+	}
+	listA := callEngram(t, sess, map[string]any{"action": "list", "project_path": repoA})
+	if listA.IsError || !strings.Contains(extractText(listA), "REPO_A_SENTINEL") || strings.Contains(extractText(listA), "REPO_B_ALLOWED") {
+		t.Fatalf("repoA must stay isolated from repoB, got err=%v text=%s", listA.IsError, extractText(listA))
+	}
+
+	// An allow-list without any pinned default repo also forbids the os.Getwd() fallback.
+	rootsOnly := connectMCP(t, Config{AllowedRoots: []string{workspace}, DefaultWorkDir: ""})
+	if r := callEngram(t, rootsOnly, map[string]any{"action": "list"}); !r.IsError || !strings.Contains(extractText(r), "project_path is required") {
+		t.Fatalf("allowed-roots without default repo must forbid implicit project_path, got err=%v text=%s", r.IsError, extractText(r))
+	}
+}
+
+// 7. [WP2 probes A/B + sibling prefix + multi-root] AllowedRoots also confines the default
+// repository (omitted project_path) and every MCP resource, "/a/bc" never matches root "/a/b",
+// and the second of several allowed roots is honoured.
+func TestHardeningMCPAllowedRootsConfineDefaultRepoAndResources(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	outside := initGitRepoAt(t, filepath.Join(t.TempDir(), "outsideRepo"))
+	outsideDBDir := filepath.Join(outside, ".git", "engram")
+
+	// Seed the outside repository with a sentinel that must never leak through the sandbox.
+	seedSess := connectMCP(t, Config{DefaultWorkDir: outside})
+	if r := callEngram(t, seedSess, map[string]any{
+		"action": "record", "kind": "invariant", "summary": "SECRET_OUTSIDE", "paths": []string{"internal/api/**"},
+	}); r.IsError {
+		t.Fatalf("seed outside repo failed: %s", extractText(r))
+	}
+
+	// A linked worktree inside the allow-list whose Git CommonDir lives outside it.
+	wtOutsideCommon := filepath.Join(workspace, ".wt", "outsideRepo", "feat")
+	if err := os.MkdirAll(filepath.Dir(wtOutsideCommon), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", outside, "worktree", "add", wtOutsideCommon, "-b", "feat-wt").CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v\n%s", err, string(out))
+	}
+
+	noLeak := func(label, text string) {
+		t.Helper()
+		for _, secret := range []string{"SECRET_OUTSIDE", outsideDBDir} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("%s leaked %q: %s", label, secret, text)
+			}
+		}
+	}
+
+	// Probe A: AllowedRoots + an out-of-root DefaultWorkDir. Resources and omitted
+	// project_path calls must be refused instead of serving the outside store.
+	strictSess := connectMCP(t, Config{DefaultWorkDir: outside, AllowedRoots: []string{workspace}, RequireProjectPath: true})
+	for _, uri := range []string{"engram://prime", "engram://status"} {
+		rr, err := strictSess.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if err == nil {
+			t.Fatalf("ReadResource(%s) must be refused for an out-of-root default repo, got %+v", uri, rr)
+		}
+		noLeak("ReadResource("+uri+")", err.Error())
+	}
+	if r := callEngram(t, strictSess, map[string]any{"action": "list"}); !r.IsError || !strings.Contains(extractText(r), "project_path is required") {
+		t.Fatalf("expected project_path requirement error, got err=%v text=%s", r.IsError, extractText(r))
+	}
+
+	// Same topology without --require-project-path: the default repository itself must be
+	// validated against AllowedRoots instead of being served blindly.
+	defaultSess := connectMCP(t, Config{DefaultWorkDir: outside, AllowedRoots: []string{workspace}})
+	defaultRes := callEngram(t, defaultSess, map[string]any{"action": "list"})
+	if !defaultRes.IsError || !strings.Contains(extractText(defaultRes), "escapes configured allowed roots") {
+		t.Fatalf("default repository outside allowed roots must be rejected, got err=%v text=%s", defaultRes.IsError, extractText(defaultRes))
+	}
+	noLeak("default repo list", extractText(defaultRes))
+
+	// Probe B: an in-root worktree whose Git CommonDir escapes the allow-list.
+	wtSess := connectMCP(t, Config{DefaultWorkDir: wtOutsideCommon, AllowedRoots: []string{workspace}, RequireProjectPath: true})
+	wtList := callEngram(t, wtSess, map[string]any{"action": "list", "project_path": wtOutsideCommon})
+	if !wtList.IsError || !strings.Contains(extractText(wtList), "escapes configured allowed roots") {
+		t.Fatalf("out-of-root worktree CommonDir must be rejected, got err=%v text=%s", wtList.IsError, extractText(wtList))
+	}
+	if rr, err := wtSess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "engram://status"}); err == nil {
+		t.Fatalf("engram://status must be refused for an out-of-root CommonDir, got %+v", rr)
+	} else {
+		noLeak("ReadResource(engram://status)", err.Error())
+	}
+
+	// Sibling prefix: "/a/b-evil" must never match root "/a/b"; the second of several
+	// allowed roots must be honoured.
+	sibling := initGitRepoAt(t, filepath.Join(filepath.Dir(workspace), filepath.Base(workspace)+"-evil"))
+	secondRoot := t.TempDir()
+	repoInSecond := initGitRepoAt(t, filepath.Join(secondRoot, "repoC"))
+
+	rootsSess := connectMCP(t, Config{AllowedRoots: []string{workspace, secondRoot}, RequireProjectPath: true})
+	siblingRes := callEngram(t, rootsSess, map[string]any{"action": "list", "project_path": sibling})
+	if !siblingRes.IsError || !strings.Contains(extractText(siblingRes), "escapes configured allowed roots") {
+		t.Fatalf("sibling-prefix repo must not match an allowed root, got err=%v text=%s", siblingRes.IsError, extractText(siblingRes))
+	}
+	if r := callEngram(t, rootsSess, map[string]any{"action": "list", "project_path": repoInSecond}); r.IsError {
+		t.Fatalf("second allowed root must be honoured, got: %s", extractText(r))
+	}
+}
+
+// 8. [WP2 probe oracle-2] A symlinked <commonDir>/engram directory must never be followed: the
+// call is refused, nothing outside leaks, and the outside store keeps its bytes and permissions.
+func TestHardeningMCPAllowedRootsRejectsSymlinkedEngramStore(t *testing.T) {
+	workspace := t.TempDir()
+	outside := initGitRepoAt(t, filepath.Join(t.TempDir(), "outsideSrc"))
+	seedSess := connectMCP(t, Config{DefaultWorkDir: outside})
+	if r := callEngram(t, seedSess, map[string]any{
+		"action": "record", "kind": "invariant", "summary": "SECRET_OUTSIDE", "paths": []string{"internal/api/**"},
+	}); r.IsError {
+		t.Fatalf("seed outside repo failed: %s", extractText(r))
+	}
+
+	clone := filepath.Join(workspace, "clone")
+	if out, err := exec.Command("git", "clone", outside, clone).CombinedOutput(); err != nil {
+		t.Fatalf("git clone: %v\n%s", err, string(out))
+	}
+	outsideEngram := filepath.Join(outside, ".git", "engram")
+	cloneEngram := filepath.Join(clone, ".git", "engram")
+	if err := os.RemoveAll(cloneEngram); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideEngram, cloneEngram); err != nil {
+		t.Fatal(err)
+	}
+
+	// Loosen the outside store modes so any chmod through the symlink is observable.
+	dbPath := filepath.Join(outsideEngram, "engram.db")
+	if err := os.Chmod(outsideEngram, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEntries, err := os.ReadDir(outsideEngram)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess := connectMCP(t, Config{AllowedRoots: []string{workspace}, RequireProjectPath: true, DefaultWorkDir: ""})
+	res := callEngram(t, sess, map[string]any{"action": "list", "project_path": clone})
+	if !res.IsError || !strings.Contains(extractText(res), "escapes configured allowed roots") {
+		t.Fatalf("symlinked engram store must be rejected, got err=%v text=%s", res.IsError, extractText(res))
+	}
+	if strings.Contains(extractText(res), "SECRET_OUTSIDE") {
+		t.Fatalf("symlinked store leaked outside records: %s", extractText(res))
+	}
+
+	// Second layer: the store itself refuses a symlinked engram directory, so non-MCP callers
+	// (CLI, doctor) cannot chmod/open through the link either.
+	if _, err := store.OpenWithOptions(filepath.Join(cloneEngram, "engram.db"), store.OpenOptions{ManagedDir: true}); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("store must reject a symlinked engram directory, got err=%v", err)
+	}
+
+	afterBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatalf("outside store bytes changed: %d -> %d bytes", len(beforeBytes), len(afterBytes))
+	}
+	afterEntries, err := os.ReadDir(outsideEngram)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("outside store directory entries changed: %d -> %d", len(beforeEntries), len(afterEntries))
+	}
+	dirInfo, err := os.Stat(outsideEngram)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("outside store dir permissions mutated to %v", dirInfo.Mode().Perm())
+	}
+	dbInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dbInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("outside db permissions mutated to %v", dbInfo.Mode().Perm())
+	}
+}
+
+// 9. [WP2 probe oracle-symlink-root] AllowedRoots are pinned to their real directory at server
+// startup, so re-pointing a root symlink while the server runs cannot widen the sandbox.
+func TestHardeningMCPAllowedRootsPinsRootSymlinkAtStartup(t *testing.T) {
+	parent := t.TempDir()
+	realAllow := filepath.Join(parent, "realAllow")
+	repoA := initGitRepoAt(t, filepath.Join(realAllow, "repoA"))
+	otherRepo := initGitRepoAt(t, filepath.Join(parent, "otherRepo"))
+	rootLink := filepath.Join(parent, "allowed-root")
+	if err := os.Symlink(realAllow, rootLink); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := connectMCP(t, Config{AllowedRoots: []string{rootLink}, RequireProjectPath: true})
+	if r := callEngram(t, sess, map[string]any{"action": "list", "project_path": repoA}); r.IsError {
+		t.Fatalf("in-root repo must be allowed, got: %s", extractText(r))
+	}
+
+	// Re-point the root symlink at the parent directory that also holds otherRepo.
+	if err := os.Remove(rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	res := callEngram(t, sess, map[string]any{"action": "list", "project_path": otherRepo})
+	if !res.IsError || !strings.Contains(extractText(res), "escapes configured allowed roots") {
+		t.Fatalf("re-pointed root symlink must not widen the sandbox, got err=%v text=%s", res.IsError, extractText(res))
+	}
+}
+
+// 6. [WP2 probe 4 fail-closed] RestrictToDefaultRepo with an invalid pinned repo refuses every call.
+func TestHardeningMCPRestrictToDefaultRepoRejectsInvalidPin(t *testing.T) {
+	repo := initRepo(t)
+	nonGit := t.TempDir()
+	sess := connectMCP(t, Config{DefaultWorkDir: nonGit, RestrictToDefaultRepo: true})
+
+	res := callEngram(t, sess, map[string]any{"action": "list", "project_path": repo})
+	if !res.IsError || !strings.Contains(extractText(res), "pinned default repository is not a valid git repository") {
+		t.Fatalf("expected fail-closed pin error, got err=%v text=%s", res.IsError, extractText(res))
+	}
+	if res := callEngram(t, sess, map[string]any{"action": "list"}); !res.IsError {
+		t.Fatalf("expected empty project_path on an invalid pin to fail, got %s", extractText(res))
 	}
 }
 
