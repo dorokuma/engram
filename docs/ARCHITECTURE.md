@@ -24,12 +24,12 @@ Engram synthesizes proven mechanisms from leading agent memory systems into a si
 7. **Deterministic Secret Firewall**:
    - Guards `record`, `link`, `export`, `import`, `sync`, and `doctor`: PEM private keys are unconditionally blocked; high-confidence provider tokens are never bypassed by placeholder heuristics.
 
-## 2. Schema v2 (Zero-Loss Auto-Migration from v1)
+## 2. Schema v3 (Zero-Loss Auto-Migration from v1/v2)
 
 - `records`: Core bi-temporal memory entities (`id`, `repo_id`, `kind`, `status`, `summary`, `detail`, `commit_sha`, `branch_hint`, `path_globs_json`, `symbols_json`, `symbol_anchors_json`, `tags_json`, `superseded_by`, `confidence`, `access_count`, `last_recalled_at`, `valid_from`, `valid_to`, `created_at`, `updated_at`).
 - `records_fts`: SQLite FTS5 (`unicode61`) virtual table synchronized atomically and repairable via `engram doctor --fix`.
 - `record_edges`: Bi-temporal directed relationship graph.
-- `record_vectors`: Pure-Go packed little-endian float32 L2-normalized embedding BLOBs keyed by `(record_id, model)`.
+- `record_vectors`: Pure-Go packed little-endian float32 L2-normalized embedding BLOBs keyed by composite primary key `(repo_id, record_id, model)`; `records` and `record_edges` likewise use composite `(repo_id, id)` primary keys for strict multi-repo isolation.
 
 ## 3. MCP Protocol Surface (Zero Tool Bloat)
 

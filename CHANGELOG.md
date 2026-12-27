@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 - **4-Channel RRF Hybrid Search (`internal/embed`, `internal/store`)**: Fuses structural path/symbol anchoring, SQLite FTS5 BM25 + CJK lexical search, dense vector cosine similarity (built-in 256-dim offline camelCase/subword/CJK embedder + optional OpenAI/Ollama HTTP `/v1/embeddings` via `ENGRAM_EMBED_URL` with automatic offline fallback), and 1-hop graph neighbor proximity via Reciprocal Rank Fusion (`k=60`).
 - **Bi-Temporal Knowledge Graph & Schema v2 (`internal/memory`, `internal/store`)**: Seamless zero-loss v1 $\rightarrow$ v2 migration adding `valid_from`/`valid_to`, point-in-time `--as-of` historical recall, typed directed `record_edges` (`supersedes`, `relates_to`, `depends_on`, `contradicts`, `derived_from`), access reinforcement, and write-time conflict/overlap warnings.
