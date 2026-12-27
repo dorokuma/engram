@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dorokuma/engram/internal/gitctx"
 	"github.com/dorokuma/engram/internal/mcpserver"
 	"github.com/dorokuma/engram/internal/memory"
 	"github.com/dorokuma/engram/internal/service"
@@ -220,8 +221,9 @@ Sync, Hygiene & Agent Integration:
   doctor       Audit SQLite integrity, permissions, FTS5/vector parity, and secrets (--fix)
   status       Repository identity, embedder, record counts, and health summary
   hook         Commit trailer extraction & non-invasive agent/git hook generators
-  mcp          Start stdio MCP server (single tool + Resources + Prompts)
-  mcp-config   Print ready-to-paste MCP server configuration JSON
+  mcp          Start stdio MCP server (single tool + Resources + Prompts); boundary flags:
+               --repo/--db/--restrict-to-default-repo/--allowed-roots/--require-project-path
+  mcp-config   Print ready-to-paste MCP server configuration JSON (same boundary flags)
   version      Print version
 `, Version)
 }
@@ -1542,16 +1544,86 @@ fi
 	}
 }
 
+// mcpConfinement carries the validated fail-closed repository boundary flags shared by
+// `engram mcp` and `engram mcp-config`.
+type mcpConfinement struct {
+	repo                  string
+	restrictToDefaultRepo bool
+	allowedRoots          []string
+	requireProjectPath    bool
+}
+
+// parseMCPConfinement validates the boundary flags up front so a misconfigured hub fails
+// closed at startup (exit 2) instead of serving arbitrary host repositories.
+func parseMCPConfinement(ctx context.Context, repo string, restrict bool, allowedRootsRaw string, rootsSet, requirePP bool) (mcpConfinement, error) {
+	c := mcpConfinement{repo: strings.TrimSpace(repo), restrictToDefaultRepo: restrict}
+	entries := splitCSV(allowedRootsRaw)
+	if rootsSet && len(entries) == 0 {
+		// An explicitly passed but empty/blank/comma-only allow-list must never degrade into
+		// an unconstrained server; fail closed like every other malformed boundary flag.
+		return mcpConfinement{}, usageErr("--allowed-roots was set but contains no directory (expected comma-separated absolute paths)")
+	}
+	for _, entry := range entries {
+		if !filepath.IsAbs(entry) {
+			return mcpConfinement{}, usageErr("--allowed-roots entry %q must be an absolute path", entry)
+		}
+		if fi, err := os.Stat(entry); err != nil || !fi.IsDir() {
+			return mcpConfinement{}, usageErr("--allowed-roots entry %q must be an existing directory", entry)
+		}
+		// Pin the resolved real directory at startup so re-pointing a root symlink while the
+		// long-lived server runs can never widen the sandbox.
+		real, err := filepath.EvalSymlinks(filepath.Clean(entry))
+		if err != nil {
+			return mcpConfinement{}, usageErr("--allowed-roots entry %q cannot be resolved: %v", entry, err)
+		}
+		c.allowedRoots = append(c.allowedRoots, real)
+	}
+	if restrict {
+		if c.repo == "" {
+			return mcpConfinement{}, usageErr("--restrict-to-default-repo requires --repo pointing to a valid Git repository")
+		}
+		if _, err := gitctx.Discover(ctx, c.repo); err != nil {
+			return mcpConfinement{}, usageErr("--restrict-to-default-repo requires --repo pointing to a valid Git repository: %v", err)
+		}
+	}
+	if len(c.allowedRoots) > 0 && c.repo != "" {
+		// A pinned default repository must itself satisfy the allow-list: otherwise every tool
+		// call omitting project_path, and all MCP resources, would serve a repository outside
+		// the configured roots.
+		info, err := gitctx.Discover(ctx, c.repo)
+		if err != nil {
+			return mcpConfinement{}, usageErr("--repo %q must be a valid Git repository when --allowed-roots is set: %v", c.repo, err)
+		}
+		if !mcpserver.RepoWithinAllowedRoots(c.allowedRoots, info) {
+			return mcpConfinement{}, usageErr("--repo %q escapes configured --allowed-roots", c.repo)
+		}
+	}
+	// A multi-repo allow-list without a pinned default repo cannot answer implicit
+	// project_path calls, so require an explicit one instead of consulting os.Getwd().
+	c.requireProjectPath = requirePP || (len(c.allowedRoots) > 0 && c.repo == "")
+	return c, nil
+}
+
 func cmdMCP(ctx context.Context, repo, db string, args []string, stderr io.Writer) error {
 	fs := newFS("mcp", stderr)
 	fs.StringVar(&repo, "repo", repo, "Default Git repository directory")
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
+	restrict := fs.Bool("restrict-to-default-repo", false, "Reject any project_path resolving to a different Git repository than --repo")
+	allowedRootsRaw := fs.String("allowed-roots", "", "Comma-separated absolute directories confining project_path worktree and common dir")
+	requirePP := fs.Bool("require-project-path", false, "Require every tool call to pass an explicit absolute project_path (disables os.Getwd() fallback)")
 	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	err := mcpserver.RunStdio(ctx, mcpserver.Config{
-		DefaultWorkDir: repo,
-		DBOverride:     db,
+	conf, err := parseMCPConfinement(ctx, repo, *restrict, *allowedRootsRaw, flagWasSet(fs, "allowed-roots"), *requirePP)
+	if err != nil {
+		return err
+	}
+	err = mcpserver.RunStdio(ctx, mcpserver.Config{
+		DefaultWorkDir:        conf.repo,
+		DBOverride:            db,
+		RestrictToDefaultRepo: conf.restrictToDefaultRepo,
+		AllowedRoots:          conf.allowedRoots,
+		RequireProjectPath:    conf.requireProjectPath,
 	})
 	if err != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ctx.Err())) {
 		// SIGINT/SIGTERM-driven shutdown (main cancels ctx) is a clean exit, not a failure.
@@ -1565,15 +1637,31 @@ func cmdMCPConfig(globalRepo, globalDB string, args []string, stdout, stderr io.
 	bin := fs.String("binary", "engram", "Path to engram binary")
 	repo := fs.String("repo", globalRepo, "Optional default --repo path")
 	db := fs.String("db", globalDB, "Optional default --db path")
+	restrict := fs.Bool("restrict-to-default-repo", false, "Pin the generated MCP server to --repo (reject cross-repo project_path)")
+	allowedRootsRaw := fs.String("allowed-roots", "", "Comma-separated absolute directories confining project_path")
+	requirePP := fs.Bool("require-project-path", false, "Require an explicit absolute project_path on every tool call")
 	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
+	conf, err := parseMCPConfinement(context.Background(), *repo, *restrict, *allowedRootsRaw, flagWasSet(fs, "allowed-roots"), *requirePP)
+	if err != nil {
+		return err
+	}
 	mcpArgs := []string{"mcp"}
-	if strings.TrimSpace(*repo) != "" {
-		mcpArgs = append(mcpArgs, "--repo", strings.TrimSpace(*repo))
+	if conf.repo != "" {
+		mcpArgs = append(mcpArgs, "--repo", conf.repo)
 	}
 	if strings.TrimSpace(*db) != "" {
 		mcpArgs = append(mcpArgs, "--db", strings.TrimSpace(*db))
+	}
+	if conf.restrictToDefaultRepo {
+		mcpArgs = append(mcpArgs, "--restrict-to-default-repo")
+	}
+	if len(conf.allowedRoots) > 0 {
+		mcpArgs = append(mcpArgs, "--allowed-roots", strings.Join(conf.allowedRoots, ","))
+	}
+	if conf.requireProjectPath {
+		mcpArgs = append(mcpArgs, "--require-project-path")
 	}
 	cfg := map[string]any{
 		"mcpServers": map[string]any{

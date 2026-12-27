@@ -117,6 +117,22 @@ func OpenWithOptions(dbPath string, opts OpenOptions) (*Store, error) {
 		return nil, errors.New("database path must not be empty")
 	}
 	dir := filepath.Dir(dbPath)
+	// Reject symlinked store components before any MkdirAll/Chmod/Open: a swapped
+	// <commonDir>/engram directory or engram.db file must never redirect chmod, the init lock,
+	// or the database itself to a path outside the repository.
+	if err := rejectSymlinkComponent(dir, "engram store directory"); err != nil {
+		return nil, err
+	}
+	for _, p := range []struct{ path, what string }{
+		{dbPath, "engram database file"},
+		{dbPath + ".init.lock", "engram init lock"},
+		{dbPath + "-wal", "engram WAL sidecar"},
+		{dbPath + "-shm", "engram SHM sidecar"},
+	} {
+		if err := rejectSymlinkComponent(p.path, p.what); err != nil {
+			return nil, err
+		}
+	}
 	_, statErr := os.Stat(dir)
 	dirExisted := statErr == nil
 	if !dirExisted {
@@ -208,6 +224,24 @@ func sqliteDSN(dbPath string, readOnly bool) string {
 		RawQuery: rawQuery,
 	}
 	return u.String()
+}
+
+// rejectSymlinkComponent rejects a path whose final component is a symbolic link, so a swapped
+// engram store directory, database file, init lock, or WAL sidecar can never be followed to
+// chmod, lock, or open a target elsewhere. Only the last segment is inspected: intermediate
+// system symlinks (e.g. /var -> /private/var) stay harmless, while a missing path is fine.
+func rejectSymlinkComponent(path, what string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("lstat %s: %w", what, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s must not be a symbolic link", what)
+	}
+	return nil
 }
 
 func chmodSidecars(dbPath string, mode os.FileMode) error {
