@@ -859,6 +859,96 @@ func TestHardeningOpenReadOnlyAndDoctorAt(t *testing.T) {
 	if _, err := DoctorAt(canceledCtx, repoDir, "", false); err == nil {
 		t.Fatal("expected canceled context to propagate error from DoctorAt")
 	}
+
+	// Custom --db inside a pre-existing unmanaged 0755 directory must:
+	// 1. keep the parent dir at 0755 (never chmodding unmanaged dirs),
+	// 2. repair loose 0644 DB/sidecar permissions to 0600 on fix=true,
+	// 3. report Healthy=true both on fix=true and subsequent fix=false (without spurious RepairedPermissions=true),
+	// while explicit --db pointing to the managed <git-common-dir>/engram/engram.db still enforces 0700.
+	unmanagedDir := filepath.Join(t.TempDir(), "shared-0755")
+	if err := os.MkdirAll(unmanagedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unmanagedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customDB := filepath.Join(unmanagedDir, "custom.db")
+	customSvc, err := Open(ctx, repoDir, customDB)
+	if err != nil {
+		t.Fatalf("Open custom DB in 0755 dir failed: %v", err)
+	}
+	if _, err := customSvc.Record(ctx, RecordInput{
+		Kind:      memory.KindDecision,
+		Summary:   "Custom DB unmanaged parent dir test",
+		PathGlobs: []string{"pkg/auth/token.go"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = customSvc.Close()
+
+	if fi, err := os.Stat(unmanagedDir); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("expected Open to preserve unmanaged dir mode 0755, got %v (err=%v)", fi.Mode().Perm(), err)
+	}
+
+	// Loosen custom DB file mode to 0644 -> DoctorAt(false) must report unhealthy without mutating.
+	if err := os.Chmod(customDB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repCustomLoose, err := DoctorAt(ctx, repoDir, customDB, false)
+	if err != nil {
+		t.Fatalf("DoctorAt(false) on loose custom DB failed: %v", err)
+	}
+	if repCustomLoose.Healthy || repCustomLoose.Integrity.FileModeOK {
+		t.Fatalf("expected DoctorAt(false) to flag loose 0644 custom DB, got %+v", repCustomLoose)
+	}
+	if fi, err := os.Stat(customDB); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("DoctorAt(false) mutated custom DB mode to %v", fi.Mode().Perm())
+	}
+
+	// DoctorAt(true) repairs custom DB to 0600, leaves unmanagedDir at 0755, and reports Healthy=true.
+	repCustomFixed, err := DoctorAt(ctx, repoDir, customDB, true)
+	if err != nil {
+		t.Fatalf("DoctorAt(true) on custom DB failed: %v", err)
+	}
+	if !repCustomFixed.Healthy || !repCustomFixed.RepairedPermissions || !repCustomFixed.Integrity.FileModeOK || !repCustomFixed.Integrity.SidecarModeOK {
+		t.Fatalf("expected DoctorAt(true) on custom DB to repair file perms and report Healthy=true, got %+v", repCustomFixed)
+	}
+	if fi, err := os.Stat(unmanagedDir); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("DoctorAt(true) unexpectedly mutated unmanaged dir mode to %v", fi.Mode().Perm())
+	}
+	if fi, err := os.Stat(customDB); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected custom DB repaired to 0600, got %v", fi.Mode().Perm())
+	}
+
+	// Subsequent DoctorAt(false) and DoctorAt(true) on healthy custom DB stay Healthy=true with no spurious repair.
+	repCustomAfterRO, err := DoctorAt(ctx, repoDir, customDB, false)
+	if err != nil || !repCustomAfterRO.Healthy {
+		t.Fatalf("expected subsequent DoctorAt(false) on custom DB Healthy=true, got %+v err=%v", repCustomAfterRO, err)
+	}
+	repCustomAfterFix, err := DoctorAt(ctx, repoDir, customDB, true)
+	if err != nil || !repCustomAfterFix.Healthy || repCustomAfterFix.RepairedPermissions {
+		t.Fatalf("expected subsequent DoctorAt(true) on healthy custom DB Healthy=true and RepairedPermissions=false, got %+v err=%v", repCustomAfterFix, err)
+	}
+
+	// Explicit --db pointing to the managed <git-common-dir>/engram/engram.db MUST still enforce dir 0700!
+	repoManaged := initTestRepo(t)
+	mSvc, err := Open(ctx, repoManaged, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedPath := mSvc.DBPath()
+	managedDir := filepath.Dir(managedPath)
+	_ = mSvc.Close()
+	if err := os.Chmod(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repManagedExplicit, err := DoctorAt(ctx, repoManaged, managedPath, false)
+	if err != nil {
+		t.Fatalf("DoctorAt(false) on explicit managed DB failed: %v", err)
+	}
+	if repManagedExplicit.Healthy || repManagedExplicit.Integrity.DirModeOK {
+		t.Fatalf("expected explicit --db targeting managed .git/engram to still enforce 0700 dir mode, got %+v", repManagedExplicit)
+	}
 }
 
 // 8. [P1 #7-10] Open & RefreshGit unborn RepoID migration with dbOverride + PersistRepoID.

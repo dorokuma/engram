@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -36,6 +37,43 @@ type Service struct {
 	managedDB bool
 }
 
+func resolveDBPath(info gitctx.RepoInfo, dbOverride string) (dbPath string, isManaged bool) {
+	defaultPath := info.StorePath()
+	trimmedOverride := strings.TrimSpace(dbOverride)
+	if trimmedOverride == "" {
+		return defaultPath, true
+	}
+	if sameFilePath(trimmedOverride, defaultPath) {
+		return defaultPath, true
+	}
+	return trimmedOverride, false
+}
+
+func sameFilePath(a, b string) bool {
+	ca := canonicalFilePath(a)
+	cb := canonicalFilePath(b)
+	return ca != "" && ca == cb
+}
+
+func canonicalFilePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	dir := filepath.Dir(abs)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(abs))
+	}
+	return filepath.Clean(abs)
+}
+
 // Open initializes a Service bound to the Git repository containing workDir.
 // If dbOverride is non-empty, that SQLite path is used instead of <git-common-dir>/engram/engram.db.
 func Open(ctx context.Context, workDir, dbOverride string) (*Service, error) {
@@ -43,12 +81,7 @@ func Open(ctx context.Context, workDir, dbOverride string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	trimmedOverride := strings.TrimSpace(dbOverride)
-	isManaged := trimmedOverride == ""
-	dbPath := info.StorePath()
-	if !isManaged {
-		dbPath = trimmedOverride
-	}
+	dbPath, isManaged := resolveDBPath(info, dbOverride)
 	st, err := store.OpenWithOptions(dbPath, store.OpenOptions{ManagedDir: isManaged})
 	if err != nil {
 		return nil, err
@@ -77,12 +110,7 @@ func OpenReadOnly(ctx context.Context, workDir, dbOverride string) (*Service, er
 	if err != nil {
 		return nil, err
 	}
-	trimmedOverride := strings.TrimSpace(dbOverride)
-	isManaged := trimmedOverride == ""
-	dbPath := info.StorePath()
-	if !isManaged {
-		dbPath = trimmedOverride
-	}
+	dbPath, isManaged := resolveDBPath(info, dbOverride)
 	st, err := store.OpenReadOnly(dbPath)
 	if err != nil {
 		return nil, err
@@ -1062,12 +1090,7 @@ func DoctorAt(ctx context.Context, workDir, dbOverride string, fix bool) (Doctor
 	if err != nil {
 		return DoctorReport{}, err
 	}
-	trimmedOverride := strings.TrimSpace(dbOverride)
-	isManaged := trimmedOverride == ""
-	dbPath := info.StorePath()
-	if !isManaged {
-		dbPath = trimmedOverride
-	}
+	dbPath, isManaged := resolveDBPath(info, dbOverride)
 
 	unhealthyReport := func(msg string) DoctorReport {
 		dirOK, fileOK, sidecarOK := inspectPermModes(dbPath)
@@ -1164,7 +1187,7 @@ func (s *Service) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	}
 
 	if fix {
-		if !integ.DirModeOK || !integ.FileModeOK || !integ.SidecarModeOK {
+		if (s.managedDB && !integ.DirModeOK) || !integ.FileModeOK || !integ.SidecarModeOK {
 			if err := s.store.RepairPermissions(); err != nil {
 				return DoctorReport{}, fmt.Errorf("repair permissions: %w", err)
 			}
@@ -1231,8 +1254,9 @@ func (s *Service) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	}
 	rep.NotesRefPresent = gitctx.NotesRefPresent(ctx, s.repo.WorktreeRoot)
 
+	dirOK := !s.managedDB || rep.Integrity.DirModeOK
 	rep.Healthy = rep.Integrity.SQLiteIntegrityOK &&
-		rep.Integrity.DirModeOK &&
+		dirOK &&
 		rep.Integrity.FileModeOK &&
 		rep.Integrity.SidecarModeOK &&
 		rep.Integrity.FTSInSync &&
