@@ -2,7 +2,7 @@
 
 ## 1. MCP Server Configuration
 
-Engram runs as a stdio MCP server exposing a single multiplexed `engram` tool (18 actions), plus MCP Resources (`engram://prime`, `engram://status`, `engram://audit`) and Prompts (`review-diff`, `capture-learning`).
+Engram runs as a stdio MCP server exposing a single multiplexed `engram` tool (19 actions), plus MCP Resources (`engram://prime`, `engram://status`, `engram://audit`) and Prompts (`review-diff`, `capture-learning`).
 
 Generate the exact JSON snippet for your current repository:
 

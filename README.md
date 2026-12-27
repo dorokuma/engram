@@ -21,7 +21,7 @@
 
 </div>
 
-`engram` stores engineering decisions, pitfalls, invariants, and dead ends in a local SQLite database inside `<git-common-dir>/engram/engram.db`. Every record stays anchored to real Git commits, file paths, and code symbols, so coding agents get short, current briefings across sessions and worktrees without reading a bloated static prompt file.
+`engram` stores engineering decisions, pitfalls, invariants, and dead ends in a local SQLite database inside `<git-common-dir>/engram/engram.db`. Every record stays anchored to real Git commits, file paths, and code symbols, so coding agents receive concise, up-to-date briefings across sessions and worktrees without reading a lengthy static prompt file.
 
 ## Features
 
@@ -111,7 +111,7 @@ check-diff: 1 governing invariant(s) matched (strict mode)
 
 ## MCP Integration
 
-Print a ready-to-paste MCP client configuration for your current repository:
+Print an MCP client configuration for the current repository:
 
 ```bash
 engram mcp-config

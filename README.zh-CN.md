@@ -8,7 +8,7 @@
 
 # engram
 
-**锚定在 Git 提交与代码符号上的本地记忆库和 PR 变更守卫，帮 AI 编程助手记住关键决策、避开踩过的坑。**
+**锚定在 Git 提交与代码符号上的本地记忆库和 PR 变更守卫，帮助 AI 编程助手记住关键决策、避免重复犯错。**
 
 [![Go 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&labelColor=18181b&logo=go)](go.mod)
 [![零 CGO](https://img.shields.io/badge/%E4%BA%8C%E8%BF%9B%E5%88%B6-%E5%8D%95%E6%96%87%E4%BB%B6%E9%9D%99%E6%80%81%20(CGO%3D0)-22c55e?style=flat-square&labelColor=18181b)](#安装)
@@ -21,17 +21,17 @@
 
 </div>
 
-`engram` 把项目里的架构决策、踩坑记录、不可破坏的约束和失败尝试，存进仓库本地的 `<git-common-dir>/engram/engram.db`。每条记忆都会绑定具体的 Git 提交、文件路径和函数符号，AI 助手开新会话或切换分支时，按需拿几条最相关的精简摘要就行，不用反复啃越来越长的静态提示词。
+`engram` 将项目中的架构决策、缺陷经验、关键约束和失败尝试保存在仓库本地的 `<git-common-dir>/engram/engram.db`。每条记忆均绑定具体的 Git 提交、文件路径与代码符号；AI 助手开启新会话或切换分支时，只需按需加载最相关的精简摘要，无需反复读取冗长的静态提示词。
 
 ## 核心功能
 
-- **多 worktree 天然共享**：同一仓库下的所有 Git worktree 共用一份本地 SQLite 数据库；需要团队同步时，可用 Git notes（`refs/notes/engram`，不污染代码 diff）或仓库内的 `.engram/ledger.jsonl` 文件。
+- **多 worktree 共享存储**：同一仓库下的所有 Git worktree 共用一份本地 SQLite 数据库；需要团队同步时，可通过 Git notes（`refs/notes/engram`，不污染代码变更）或仓库内的 `.engram/ledger.jsonl` 文件同步。
 - **自动发现过期记忆与符号漂移**：持续跟踪锚定文件的改动和函数声明变化（支持 Go、TypeScript、JavaScript、Python、Rust 和 Shell）。一旦相关代码被大幅改写，记忆会自动标出 `aging` 或 `stale`。
-- **提交前与 PR 变更检查**：`engram check-diff` 会扫描暂存区或分支差异涉及的文件和符号，在代码合入前主动列出所有命中的约束（`invariant`）与踩坑提醒（`pitfall`）。
-- **分层按需加载，省 token**：新会话先用 `prime` 拉一份极短索引，再按需要用 `timeline` 看前后上下文，最后只对挑中的 ID 调 `show` 展开全文。
-- **支持时间回溯与关系图**：过时决策不会被粗暴覆盖，而是标记替代关系；可以用 `--as-of` 查任意历史时间点生效的规则，也能用有向边把相关记录串成图。
-- **单工具 MCP 服务**：通过一个 `engram(action=...)` 工具提供全部记忆操作，不占满模型上下文的工具列表，同时提供原生 MCP Resources（`engram://prime`、`engram://status`、`engram://audit`）和 Prompts（`review-diff`、`capture-learning`）。
-- **内置密钥拦截**：写入、导入、导出和同步都会先过密钥扫描，自动拦截私钥、各类平台 Token 和带密码的连接串。
+- **提交前与 PR 变更检查**：`engram check-diff` 扫描暂存区或分支差异涉及的文件和符号，在代码合入前主动列出所有命中的约束（`invariant`）与风险提醒（`pitfall`）。
+- **分层按需加载，降低 token 消耗**：新会话先通过 `prime` 获取紧凑索引，再按需用 `timeline` 查看相邻记录，最后仅对目标 ID 执行 `show` 展开全文。
+- **支持时间回溯与关系图**：过时决策不会被直接覆盖，而是记录替代关系；可通过 `--as-of` 查询任意历史时间点生效的规则，并通过有向边关联相关记录。
+- **单工具 MCP 服务**：通过单一 `engram(action=...)` 工具提供全部记忆操作，减少模型上下文中的工具定义占用，同时提供原生 MCP Resources（`engram://prime`、`engram://status`、`engram://audit`）和 Prompts（`review-diff`、`capture-learning`）。
+- **内置密钥拦截**：写入、导入、导出和同步均会先经过密钥扫描，自动拦截私钥、各类平台 Token 和包含密码的连接串。
 
 ## 安装
 
@@ -76,7 +76,7 @@ engram prime
 engram check-diff --base main --strict-invariants
 ```
 
-开启 `--strict-invariants` 后，只要本次变更触碰了有效约束，`engram check-diff` 就会列出对应记录并返回退出码 `3`，方便直接接入 pre-commit 钩子或 CI：
+启用 `--strict-invariants` 后，只要本次变更触碰有效约束，`engram check-diff` 即会列出对应记录并返回退出码 `3`，便于接入 pre-commit 钩子或 CI：
 
 ```text
 ## Engram Diff Guard (branch=main, files=29, symbols=95, governing=2)
@@ -103,9 +103,9 @@ check-diff: 1 governing invariant(s) matched (strict mode)
 | `engram timeline` | 查看某条记忆前后或指定时间段内的记录 |
 | `engram show <id...>` | 查看单条或多条记忆的完整内容、漂移状态和关联边 |
 | `engram link <from> <rel> <to>` | 建立记录关联（`supersedes`、`relates_to`、`depends_on`、`contradicts`、`derived_from`） |
-| `engram check-diff` | 检查暂存区或分支 diff 命中的约束和踩坑记录 |
+| `engram check-diff` | 检查暂存区或分支变更命中的约束与风险记录 |
 | `engram audit` / `verify` | 巡检已漂移的记忆，确认代码无误后刷新锚点 |
-| `engram consolidate` | 查找已合入分支的废弃记录和近似重复条目（加 `--apply` 执行清理） |
+| `engram consolidate` | 查找已合入分支的废弃记录和近似重复条目（传入 `--apply` 执行清理） |
 | `engram sync push\|pull` | 通过 `refs/notes/engram`（默认）或 `.engram/ledger.jsonl`（`--ledger`）同步 |
 | `engram doctor [--fix]` | 检查数据库完整性、文件权限、索引一致性和敏感信息残留 |
 
@@ -135,11 +135,11 @@ engram hook agent claude   # 也支持 agy、cursor、codex、git
 | `ENGRAM_EMBED_MODEL` | 模型名称（例如 `nomic-embed-text`） |
 | `ENGRAM_EMBED_API_KEY` | 远程接口可选的 Bearer 密钥 |
 
-任意子命令都支持全局参数 `--repo <目录>` 与 `--db <路径>`，用来显式指定仓库和数据库文件位置。
+任意子命令均支持全局参数 `--repo <目录>` 与 `--db <路径>`，用于显式指定仓库与数据库路径。
 
 ## 安全与权限边界
 
-- **密钥防火墙**：PEM、PGP、age、PuTTY 私钥即使加 `--redact` 也会直接拒写；常见云平台 Token、带密码的数据库连接串和环境变量赋值默认拦截，显式传 `--redact` 时自动脱敏。
+- **密钥防火墙**：PEM、PGP、age、PuTTY 私钥即使传入 `--redact` 也会直接拒绝写入；常见平台 Token、包含密码的数据库连接串和凭据赋值默认拦截，显式传入 `--redact` 时自动脱敏。
 - **最小文件权限**：默认托管目录权限为 `0700`，数据库文件、SQLite 伴生文件（`-wal`/`-shm`）以及 `export --out` 导出文件权限均为 `0600`。
 - **仓库隔离**：每条记录按仓库身份严格分区，MCP 服务会拒绝相对路径以及跨仓库的数据库路径覆盖。
 
