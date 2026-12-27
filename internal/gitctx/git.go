@@ -851,6 +851,17 @@ func NotesRefPresent(ctx context.Context, worktreeRoot string) bool {
 	return strings.TrimSpace(out) != ""
 }
 
+func notesIdentityArgs(ctx context.Context, worktreeRoot string) []string {
+	var args []string
+	if out, err := gitRun(ctx, worktreeRoot, "config", "--get", "user.name"); err != nil || strings.TrimSpace(out) == "" {
+		args = append(args, "-c", "user.name=engram")
+	}
+	if out, err := gitRun(ctx, worktreeRoot, "config", "--get", "user.email"); err != nil || strings.TrimSpace(out) == "" {
+		args = append(args, "-c", "user.email=engram@local")
+	}
+	return args
+}
+
 // WriteNotesLedger writes a JSONL memory ledger to refs/notes/engram attached to targetCommit.
 func WriteNotesLedger(ctx context.Context, worktreeRoot, targetCommit string, payload []byte) error {
 	if strings.TrimSpace(targetCommit) == "" {
@@ -860,7 +871,8 @@ func WriteNotesLedger(ctx context.Context, worktreeRoot, targetCommit string, pa
 	if err != nil {
 		return fmt.Errorf("invalid target commit %q: %w", targetCommit, err)
 	}
-	cmd := gitCmd(ctx, worktreeRoot, "notes", "--ref="+NotesRef, "add", "-f", "-F", "-", "--end-of-options", sha)
+	writeArgs := append(notesIdentityArgs(ctx, worktreeRoot), "notes", "--ref="+NotesRef, "add", "-f", "-F", "-", "--end-of-options", sha)
+	cmd := gitCmd(ctx, worktreeRoot, writeArgs...)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -929,7 +941,8 @@ func PruneNotesExcept(ctx context.Context, worktreeRoot, keepCommit string) (int
 		if end > len(toRemove) {
 			end = len(toRemove)
 		}
-		args := append([]string{"notes", "--ref=" + NotesRef, "remove", "--ignore-missing", "--end-of-options"}, toRemove[i:end]...)
+		idArgs := notesIdentityArgs(ctx, worktreeRoot)
+		args := append(append(idArgs, "notes", "--ref="+NotesRef, "remove", "--ignore-missing", "--end-of-options"), toRemove[i:end]...)
 		if _, err := gitRun(ctx, worktreeRoot, args...); err != nil {
 			return pruned, err
 		}
