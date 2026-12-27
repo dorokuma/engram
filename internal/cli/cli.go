@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,6 +30,22 @@ type exitError struct {
 
 func (e exitError) Error() string { return e.msg }
 
+// usageErr reports a command-line usage mistake (bad flag, bad value, wrong positional count) with exit code 2.
+func usageErr(format string, a ...any) error {
+	return exitError{code: 2, msg: "error: " + fmt.Sprintf(format, a...)}
+}
+
+// helpRequest is returned when -h/--help was requested; Run prints the help text to stdout and exits 0.
+type helpRequest struct {
+	text string
+	fs   *flag.FlagSet
+}
+
+func (h helpRequest) Error() string { return flag.ErrHelp.Error() }
+func (h helpRequest) Unwrap() error { return flag.ErrHelp }
+
+func isHelpArg(a string) bool { return a == "-h" || a == "--help" || a == "-help" }
+
 // Run executes the engram CLI and returns a Unix exit code.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -35,40 +54,44 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	var globalRepo, globalDB string
+globalFlags:
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		switch args[0] {
-		case "-h", "--help":
+		a := args[0]
+		switch {
+		case a == "--":
+			args = args[1:]
+			break globalFlags
+		case isHelpArg(a):
 			printUsage(stdout)
 			return 0
-		case "-V", "--version":
+		case a == "-V" || a == "--version" || a == "-version":
 			fmt.Fprintf(stdout, "engram %s\n", Version)
 			return 0
-		case "--repo":
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		val, hasVal := "", false
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name, val, hasVal = name[:i], name[i+1:], true
+		}
+		if name != "repo" && name != "db" {
+			fmt.Fprintf(stderr, "error: unknown flag %q\n", a)
+			printUsage(stderr)
+			return 2
+		}
+		if hasVal {
+			args = args[1:]
+		} else {
 			if len(args) < 2 {
-				fmt.Fprintln(stderr, "error: --repo requires a path")
+				fmt.Fprintf(stderr, "error: --%s requires a path\n", name)
 				return 2
 			}
-			globalRepo = args[1]
+			val = args[1]
 			args = args[2:]
-		case "--db":
-			if len(args) < 2 {
-				fmt.Fprintln(stderr, "error: --db requires a path")
-				return 2
-			}
-			globalDB = args[1]
-			args = args[2:]
-		default:
-			if strings.HasPrefix(args[0], "--repo=") {
-				globalRepo = strings.TrimPrefix(args[0], "--repo=")
-				args = args[1:]
-			} else if strings.HasPrefix(args[0], "--db=") {
-				globalDB = strings.TrimPrefix(args[0], "--db=")
-				args = args[1:]
-			} else {
-				fmt.Fprintf(stderr, "error: unknown flag %q\n", args[0])
-				printUsage(stderr)
-				return 2
-			}
+		}
+		if name == "repo" {
+			globalRepo = val
+		} else {
+			globalDB = val
 		}
 	}
 
@@ -135,7 +158,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "mcp":
 		err = cmdMCP(ctx, globalRepo, globalDB, subArgs, stderr)
 	case "mcp-config":
-		err = cmdMCPConfig(subArgs, stdout, stderr)
+		err = cmdMCPConfig(globalRepo, globalDB, subArgs, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "error: unknown subcommand %q\n", sub)
 		printUsage(stderr)
@@ -143,6 +166,11 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	if err != nil {
+		var hr helpRequest
+		if errors.As(err, &hr) {
+			printHelp(stdout, hr)
+			return 0
+		}
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -198,32 +226,135 @@ Sync, Hygiene & Agent Integration:
 `, Version)
 }
 
+func printHelp(w io.Writer, hr helpRequest) {
+	if hr.text != "" {
+		fmt.Fprint(w, hr.text)
+	}
+	if hr.fs != nil {
+		if hr.text == "" {
+			fmt.Fprintf(w, "Usage: engram %s [flags]\n", hr.fs.Name())
+		}
+		hasFlags := false
+		hr.fs.VisitAll(func(*flag.Flag) { hasFlags = true })
+		if hasFlags {
+			fmt.Fprintln(w, "\nFlags:")
+			hr.fs.SetOutput(w)
+			hr.fs.PrintDefaults()
+			hr.fs.SetOutput(io.Discard)
+		}
+	}
+}
+
+// flagTokenCount reports how many argv tokens the flag token tok consumes (1 for bool/inline values, else 2).
+func flagTokenCount(fs *flag.FlagSet, tok string) int {
+	name := strings.TrimPrefix(strings.TrimPrefix(tok, "-"), "-")
+	if strings.Contains(name, "=") {
+		return 1
+	}
+	f := fs.Lookup(name)
+	if f == nil {
+		return 1
+	}
+	if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+		return 1
+	}
+	return 2
+}
+
+// parseFlags wraps fs.Parse, mapping -h/--help to helpRequest and parse failures to a single exit-2 error.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return helpRequest{fs: fs}
+		}
+		return usageErr("%s: %v", fs.Name(), err)
+	}
+	return nil
+}
+
 // parseInterspersed parses flags mixed freely before or after positional arguments (like git/gh).
+// A bare "--" terminates flag parsing: every later token is a literal positional argument.
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
 	cur := args
 	for len(cur) > 0 {
-		if err := fs.Parse(cur); err != nil {
+		tok := cur[0]
+		if tok == "--" {
+			pos = append(pos, cur[1:]...)
+			break
+		}
+		if len(tok) < 2 || tok[0] != '-' {
+			pos = append(pos, tok)
+			cur = cur[1:]
+			continue
+		}
+		n := flagTokenCount(fs, tok)
+		if n > len(cur) {
+			n = len(cur)
+		}
+		if err := parseFlags(fs, cur[:n]); err != nil {
 			return nil, err
 		}
-		rest := fs.Args()
-		if len(rest) == 0 {
-			break
-		}
-		if rest[0] == "--" {
-			pos = append(pos, rest[1:]...)
-			break
-		}
-		pos = append(pos, rest[0])
-		cur = rest[1:]
+		cur = cur[n:]
 	}
 	return pos, nil
 }
 
-func newFS(name string, stderr io.Writer) *flag.FlagSet {
+// parseNoArgs parses a flag-only subcommand, rejecting any positional argument instead of silently
+// dropping it (and every flag after it).
+func parseNoArgs(fs *flag.FlagSet, args []string) error {
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usageErr("%s: unexpected argument %q", fs.Name(), pos[0])
+	}
+	return nil
+}
+
+func newFS(name string, _ io.Writer) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	return fs
+}
+
+// flagWasSet reports whether the named flag was explicitly passed on the command line.
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func parseKindFlag(raw string, required bool) (memory.Kind, error) {
+	k := memory.Kind(strings.ToLower(strings.TrimSpace(raw)))
+	if k == "" {
+		if required {
+			return "", usageErr("--kind is required (decision|pitfall|invariant|dead_end)")
+		}
+		return "", nil
+	}
+	if !k.Valid() {
+		return "", usageErr("invalid --kind %q (expected decision|pitfall|invariant|dead_end)", raw)
+	}
+	return k, nil
+}
+
+func parseStatusFlag(raw string) (memory.Status, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "all" {
+		return "", nil
+	}
+	st := memory.Status(s)
+	if !st.Valid() {
+		return "", usageErr("invalid --status %q (expected active|superseded|archived|all)", raw)
+	}
+	return st, nil
 }
 
 func splitCSV(raw string) []string {
@@ -240,18 +371,24 @@ func splitCSV(raw string) []string {
 	return out
 }
 
-func parseTimeFlag(raw string) (time.Time, error) {
+// parseTimeFlag parses RFC3339 or YYYY-MM-DD. A date-only value maps to 00:00:00Z, or to the last
+// nanosecond of that UTC day when endOfDay is set (inclusive upper bounds such as --until / --as-of).
+func parseTimeFlag(raw string, endOfDay bool) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}, nil
 	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t, nil
 	}
 	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return t.UTC(), nil
+		t = t.UTC()
+		if endOfDay {
+			t = t.Add(24*time.Hour - time.Nanosecond)
+		}
+		return t, nil
 	}
-	return time.Time{}, fmt.Errorf("invalid timestamp %q (expected RFC3339 or YYYY-MM-DD)", s)
+	return time.Time{}, usageErr("invalid timestamp %q (expected RFC3339 or YYYY-MM-DD)", s)
 }
 
 func writeJSON(w io.Writer, v any) error {
@@ -265,7 +402,7 @@ func cmdInit(ctx context.Context, repo, db string, args []string, stdout, stderr
 	fs.StringVar(&repo, "repo", repo, "Git repository directory")
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -292,7 +429,7 @@ func cmdPrime(ctx context.Context, repo, db string, args []string, stdout, stder
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	maxTokens := fs.Int("max-tokens", service.DefaultPrimeMaxTokens, "Maximum token budget")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -306,6 +443,12 @@ func cmdPrime(ctx context.Context, repo, db string, args []string, stdout, stder
 		return err
 	}
 	if *asJSON {
+		if out.Highlights == nil {
+			out.Highlights = []memory.ScoredRecord{}
+		}
+		if out.WorkflowHints == nil {
+			out.WorkflowHints = []string{}
+		}
 		return writeJSON(stdout, out)
 	}
 	fmt.Fprint(stdout, service.FormatPrimeMarkdown(out))
@@ -327,8 +470,15 @@ func cmdRecord(ctx context.Context, repo, db string, args []string, stdout, stde
 	allowRedact := fs.Bool("redact", false, "Redact non-PEM credentials instead of rejecting")
 	force := fs.Bool("force", false, "Allow duplicate active summary+paths")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
+	}
+	k, err := parseKindFlag(*kind, true)
+	if err != nil {
+		return err
+	}
+	if c := *confidence; math.IsNaN(c) || math.IsInf(c, 0) || c <= 0 || c > 1 {
+		return usageErr("invalid --confidence %v (expected a number in (0, 1])", c)
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -337,7 +487,7 @@ func cmdRecord(ctx context.Context, repo, db string, args []string, stdout, stde
 	defer svc.Close()
 
 	res, err := svc.Record(ctx, service.RecordInput{
-		Kind:         memory.Kind(strings.TrimSpace(*kind)),
+		Kind:         k,
 		Summary:      *summary,
 		Detail:       *detail,
 		PathGlobs:    splitCSV(*pathsCSV),
@@ -381,15 +531,19 @@ func cmdRecall(ctx context.Context, repo, db string, args []string, stdout, stde
 	includeAll := fs.Bool("all", false, "Include superseded and archived records")
 	noGraph := fs.Bool("no-graph", false, "Disable 1-hop graph neighbor boost")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 
 	level, err := memory.NormalizeDetailLevel(*detail)
 	if err != nil {
+		return usageErr("%v", err)
+	}
+	asOf, err := parseTimeFlag(*asOfStr, true)
+	if err != nil {
 		return err
 	}
-	asOf, err := parseTimeFlag(*asOfStr)
+	k, err := parseKindFlag(*kind, false)
 	if err != nil {
 		return err
 	}
@@ -404,7 +558,7 @@ func cmdRecall(ctx context.Context, repo, db string, args []string, stdout, stde
 		Paths:           splitCSV(*pathsCSV),
 		Symbols:         splitCSV(*symbolsCSV),
 		Query:           *query,
-		Kind:            memory.Kind(strings.TrimSpace(*kind)),
+		Kind:            k,
 		DetailLevel:     level,
 		AsOf:            asOf,
 		MaxTokens:       *maxTokens,
@@ -416,6 +570,9 @@ func cmdRecall(ctx context.Context, repo, db string, args []string, stdout, stde
 		return err
 	}
 	if *asJSON {
+		if out.Records == nil {
+			out.Records = []memory.ScoredRecord{}
+		}
 		return writeJSON(stdout, out)
 	}
 	fmt.Fprint(stdout, service.FormatRecallMarkdown(out))
@@ -439,9 +596,13 @@ func cmdSearch(ctx context.Context, repo, db string, args []string, stdout, stde
 	}
 	query := strings.TrimSpace(strings.Join(pos, " "))
 	if query == "" {
-		return errors.New("usage: engram search <query> [flags]")
+		return usageErr("usage: engram search <query> [flags]")
 	}
 	level, err := memory.NormalizeDetailLevel(*detail)
+	if err != nil {
+		return usageErr("%v", err)
+	}
+	k, err := parseKindFlag(*kind, false)
 	if err != nil {
 		return err
 	}
@@ -454,7 +615,7 @@ func cmdSearch(ctx context.Context, repo, db string, args []string, stdout, stde
 	out, err := svc.Recall(ctx, service.RecallInput{
 		Paths:           splitCSV(*pathsCSV),
 		Query:           query,
-		Kind:            memory.Kind(strings.TrimSpace(*kind)),
+		Kind:            k,
 		DetailLevel:     level,
 		MaxTokens:       *maxTokens,
 		Limit:           *limit,
@@ -464,6 +625,9 @@ func cmdSearch(ctx context.Context, repo, db string, args []string, stdout, stde
 		return err
 	}
 	if *asJSON {
+		if out.Records == nil {
+			out.Records = []memory.ScoredRecord{}
+		}
 		return writeJSON(stdout, out)
 	}
 	fmt.Fprint(stdout, service.FormatRecallMarkdown(out))
@@ -483,16 +647,23 @@ func cmdTimeline(ctx context.Context, repo, db string, args []string, stdout, st
 	untilStr := fs.String("until", "", "End timestamp (RFC3339 or YYYY-MM-DD)")
 	limit := fs.Int("limit", 20, "Maximum records when no anchor is specified")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	since, err := parseTimeFlag(*sinceStr)
+	since, err := parseTimeFlag(*sinceStr, false)
 	if err != nil {
 		return err
 	}
-	until, err := parseTimeFlag(*untilStr)
+	until, err := parseTimeFlag(*untilStr, true)
 	if err != nil {
 		return err
+	}
+	k, err := parseKindFlag(*kind, false)
+	if err != nil {
+		return err
+	}
+	if *before < 0 || *after < 0 {
+		return usageErr("--before and --after must be >= 0")
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -501,19 +672,24 @@ func cmdTimeline(ctx context.Context, repo, db string, args []string, stdout, st
 	defer svc.Close()
 
 	items, err := svc.Timeline(ctx, service.TimelineInput{
-		AnchorID: *anchor,
-		Before:   *before,
-		After:    *after,
-		Branch:   *branch,
-		Kind:     memory.Kind(strings.TrimSpace(*kind)),
-		Since:    since,
-		Until:    until,
-		Limit:    *limit,
+		AnchorID:  *anchor,
+		Before:    *before,
+		BeforeSet: flagWasSet(fs, "before"),
+		After:     *after,
+		AfterSet:  flagWasSet(fs, "after"),
+		Branch:    *branch,
+		Kind:      k,
+		Since:     since,
+		Until:     until,
+		Limit:     *limit,
 	})
 	if err != nil {
 		return err
 	}
 	if *asJSON {
+		if items == nil {
+			items = []memory.ScoredRecord{}
+		}
 		return writeJSON(stdout, items)
 	}
 	if len(items) == 0 {
@@ -541,7 +717,11 @@ func cmdLink(ctx context.Context, repo, db string, args []string, stdout, stderr
 		return err
 	}
 	if len(pos) != 3 {
-		return errors.New("usage: engram link <from-id> <supersedes|relates_to|depends_on|contradicts|derived_from> <to-id>")
+		return usageErr("usage: engram link <from-id> <supersedes|relates_to|depends_on|contradicts|derived_from> <to-id>")
+	}
+	rel := memory.Relation(strings.ToLower(strings.TrimSpace(pos[1])))
+	if !rel.Valid() {
+		return usageErr("invalid relation %q (expected supersedes|relates_to|depends_on|contradicts|derived_from)", pos[1])
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -549,7 +729,7 @@ func cmdLink(ctx context.Context, repo, db string, args []string, stdout, stderr
 	}
 	defer svc.Close()
 
-	edge, err := svc.Link(ctx, pos[0], memory.Relation(strings.TrimSpace(pos[1])), pos[2], *note)
+	edge, err := svc.Link(ctx, pos[0], rel, pos[2], *note)
 	if err != nil {
 		return err
 	}
@@ -571,7 +751,10 @@ func cmdGraph(ctx context.Context, repo, db string, args []string, stdout, stder
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: engram graph <id> [--depth 2]")
+		return usageErr("usage: engram graph <id> [--depth 2]")
+	}
+	if *depth < 1 || *depth > 3 {
+		return usageErr("invalid --depth %d (expected 1..3)", *depth)
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -584,6 +767,12 @@ func cmdGraph(ctx context.Context, repo, db string, args []string, stdout, stder
 		return err
 	}
 	if *asJSON {
+		if g.Nodes == nil {
+			g.Nodes = []memory.Record{}
+		}
+		if g.Edges == nil {
+			g.Edges = []memory.Edge{}
+		}
 		return writeJSON(stdout, g)
 	}
 	fmt.Fprintf(stdout, "Graph around %s (depth=%d, nodes=%d, edges=%d)\n", g.RootID, g.Depth, len(g.Nodes), len(g.Edges))
@@ -609,7 +798,7 @@ func cmdCheckDiff(ctx context.Context, repo, db string, args []string, stdout, s
 	maxTokens := fs.Int("max-tokens", 2400, "Maximum token budget")
 	strictInv := fs.Bool("strict-invariants", false, "Exit with code 3 when governing active invariants are matched")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -627,6 +816,9 @@ func cmdCheckDiff(ctx context.Context, repo, db string, args []string, stdout, s
 		return err
 	}
 	if *asJSON {
+		if rep.ChangedFiles == nil {
+			rep.ChangedFiles = []string{}
+		}
 		if err := writeJSON(stdout, rep); err != nil {
 			return err
 		}
@@ -644,7 +836,7 @@ func cmdStatus(ctx context.Context, repo, db string, args []string, stdout, stde
 	fs.StringVar(&repo, "repo", repo, "Git repository directory")
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -702,7 +894,7 @@ func cmdAudit(ctx context.Context, repo, db string, args []string, stdout, stder
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	archiveMerged := fs.Bool("archive-merged", false, "Automatically archive dead_end records from already-merged branches")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -716,6 +908,9 @@ func cmdAudit(ctx context.Context, repo, db string, args []string, stdout, stder
 		return err
 	}
 	if *asJSON {
+		if rep.Items == nil {
+			rep.Items = []service.AuditItem{}
+		}
 		return writeJSON(stdout, rep)
 	}
 	fmt.Fprintf(stdout, "Engram Audit (active=%d fresh=%d aging=%d stale=%d unknown=%d symbol_drifts=%d merged_dead_ends=%d)\n",
@@ -743,7 +938,7 @@ func cmdVerify(ctx context.Context, repo, db string, args []string, stdout, stde
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: engram verify <id>")
+		return usageErr("usage: engram verify <id>")
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -769,7 +964,7 @@ func cmdConsolidate(ctx context.Context, repo, db string, args []string, stdout,
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	apply := fs.Bool("apply", false, "Archive merged dead_ends and supersede older near-duplicate records")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -799,16 +994,12 @@ func cmdDoctor(ctx context.Context, repo, db string, args []string, stdout, stde
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	fix := fs.Bool("fix", false, "Auto-repair permissions, FTS5 index, orphan edges, and missing vectors")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	svc, err := service.Open(ctx, repo, db)
-	if err != nil {
-		return err
-	}
-	defer svc.Close()
-
-	rep, err := svc.Doctor(ctx, *fix)
+	// DoctorAt never mutates permissions before inspecting them (unless --fix) and reports
+	// missing/corrupt databases as an unhealthy structured report instead of failing to open.
+	rep, err := service.DoctorAt(ctx, repo, db, *fix)
 	if err != nil {
 		return err
 	}
@@ -817,10 +1008,14 @@ func cmdDoctor(ctx context.Context, repo, db string, args []string, stdout, stde
 			return err
 		}
 	} else {
-		fmt.Fprintf(stdout, "Engram Doctor (healthy=%v, schema=v%s, embedder=%s)\n  SQLite integrity: %v (%s)\n  Permissions:      dir0700=%v file0600=%v\n  FTS5 parity:      %v (records=%d fts=%d)\n  Vectors:          indexed=%d missing=%d\n  Graph edges:      total=%d orphan=%d\n  Secrets flagged:  %d\n  Sync backends:    notes=%v ledger=%v\n",
-			rep.Healthy, rep.Integrity.SchemaVersion, rep.Embedder,
+		schemaVer := "unknown"
+		if rep.Integrity.SchemaVersion != "" {
+			schemaVer = "v" + rep.Integrity.SchemaVersion
+		}
+		fmt.Fprintf(stdout, "Engram Doctor (healthy=%v, schema=%s, embedder=%s)\n  SQLite integrity: %v (%s)\n  Permissions:      dir0700=%v file0600=%v sidecars0600=%v\n  FTS5 parity:      %v (records=%d fts=%d)\n  Vectors:          indexed=%d missing=%d\n  Graph edges:      total=%d orphan=%d\n  Secrets flagged:  %d\n  Sync backends:    notes=%v ledger=%v\n",
+			rep.Healthy, schemaVer, rep.Embedder,
 			rep.Integrity.SQLiteIntegrityOK, rep.Integrity.IntegrityMessage,
-			rep.Integrity.DirModeOK, rep.Integrity.FileModeOK,
+			rep.Integrity.DirModeOK, rep.Integrity.FileModeOK, rep.Integrity.SidecarModeOK,
 			rep.Integrity.FTSInSync, rep.Integrity.RecordCount, rep.Integrity.FTSCount,
 			rep.Integrity.VectorCount, rep.MissingVectors,
 			rep.Integrity.EdgeCount, rep.Integrity.OrphanEdgeCount,
@@ -841,13 +1036,17 @@ func cmdList(ctx context.Context, repo, db string, args []string, stdout, stderr
 	branch := fs.String("branch", "", "Filter by branch")
 	limit := fs.Int("limit", 0, "Limit number of records")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 
-	stFilter := memory.Status(strings.TrimSpace(*status))
-	if strings.EqualFold(*status, "all") {
-		stFilter = ""
+	stFilter, err := parseStatusFlag(*status)
+	if err != nil {
+		return err
+	}
+	k, err := parseKindFlag(*kind, false)
+	if err != nil {
+		return err
 	}
 
 	svc, err := service.Open(ctx, repo, db)
@@ -857,7 +1056,7 @@ func cmdList(ctx context.Context, repo, db string, args []string, stdout, stderr
 	defer svc.Close()
 
 	recs, err := svc.List(ctx, store.ListFilter{
-		Kind:   memory.Kind(strings.TrimSpace(*kind)),
+		Kind:   k,
 		Status: stFilter,
 		Branch: strings.TrimSpace(*branch),
 		Limit:  *limit,
@@ -866,6 +1065,9 @@ func cmdList(ctx context.Context, repo, db string, args []string, stdout, stderr
 		return err
 	}
 	if *asJSON {
+		if recs == nil {
+			recs = []memory.Record{}
+		}
 		return writeJSON(stdout, recs)
 	}
 	if len(recs) == 0 {
@@ -889,7 +1091,19 @@ func cmdShow(ctx context.Context, repo, db string, args []string, stdout, stderr
 		return err
 	}
 	if len(pos) < 1 {
-		return errors.New("usage: engram show <id> [id2 ...]")
+		return usageErr("usage: engram show <id> [id2 ...]")
+	}
+	ids := make([]string, 0, len(pos))
+	seen := make(map[string]bool, len(pos))
+	for _, p := range pos {
+		id := strings.TrimSpace(p)
+		if id == "" {
+			return usageErr("show: empty record ID")
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -897,26 +1111,35 @@ func cmdShow(ctx context.Context, repo, db string, args []string, stdout, stderr
 	}
 	defer svc.Close()
 
+	items, err := svc.BatchGet(ctx, ids)
+	if err != nil {
+		return err
+	}
+	found := make(map[string]bool, len(items))
+	for _, it := range items {
+		found[it.Record.ID] = true
+	}
+	var missing []string
+	for _, id := range ids {
+		if !found[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %s", store.ErrNotFound, strings.Join(missing, ", "))
+	}
+
 	if len(pos) == 1 {
-		items, err := svc.BatchGet(ctx, []string{pos[0]})
-		if err != nil {
-			return err
-		}
-		if len(items) == 0 {
-			return store.ErrNotFound
-		}
 		if *asJSON {
 			return writeJSON(stdout, items[0])
 		}
 		fmt.Fprint(stdout, service.FormatRecordCardAt(items[0], memory.DetailFull))
 		return nil
 	}
-
-	items, err := svc.BatchGet(ctx, pos)
-	if err != nil {
-		return err
-	}
 	if *asJSON {
+		if items == nil {
+			items = []memory.ScoredRecord{}
+		}
 		return writeJSON(stdout, items)
 	}
 	for _, it := range items {
@@ -935,7 +1158,7 @@ func cmdSupersede(ctx context.Context, repo, db string, args []string, stdout, s
 		return err
 	}
 	if len(pos) < 1 || len(pos) > 2 {
-		return errors.New("usage: engram supersede <old-id> [new-id]")
+		return usageErr("usage: engram supersede <old-id> [new-id]")
 	}
 	oldID := pos[0]
 	newID := ""
@@ -968,7 +1191,7 @@ func cmdArchive(ctx context.Context, repo, db string, args []string, stdout, std
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: engram archive <id>")
+		return usageErr("usage: engram archive <id>")
 	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
@@ -992,7 +1215,7 @@ func cmdExport(ctx context.Context, repo, db string, args []string, stdout, stde
 	fs.StringVar(&repo, "repo", repo, "Git repository directory")
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	outPath := fs.String("out", "", "Output file path (default stdout)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	svc, err := service.Open(ctx, repo, db)
@@ -1001,17 +1224,45 @@ func cmdExport(ctx context.Context, repo, db string, args []string, stdout, stde
 	}
 	defer svc.Close()
 
-	w := stdout
-	if *outPath != "" {
-		f, err := os.OpenFile(*outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		w = f
+	// Buffer the complete, firewall-validated JSONL before touching stdout or the destination file.
+	var buf bytes.Buffer
+	if _, err := svc.ExportJSONL(ctx, &buf); err != nil {
+		return err
 	}
-	_, err = svc.ExportJSONL(ctx, w)
-	return err
+	if *outPath == "" {
+		_, err := stdout.Write(buf.Bytes())
+		return err
+	}
+	return writeFileAtomic(*outPath, buf.Bytes())
+}
+
+// writeFileAtomic writes data to a 0600 temp file beside path, fsyncs it, and renames it over path so an
+// existing file is either fully replaced (with 0600 mode) or left untouched on any error.
+func writeFileAtomic(path string, data []byte) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err = f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func cmdImport(ctx context.Context, repo, db string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -1020,16 +1271,11 @@ func cmdImport(ctx context.Context, repo, db string, args []string, stdin io.Rea
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
 	inPath := fs.String("in", "", "Input JSONL file path (default stdin)")
 	allowRedact := fs.Bool("redact", false, "Redact non-PEM credentials instead of rejecting")
+	strict := fs.Bool("strict", false, "Exit non-zero when any line is rejected")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	svc, err := service.Open(ctx, repo, db)
-	if err != nil {
-		return err
-	}
-	defer svc.Close()
-
 	r := stdin
 	if *inPath != "" {
 		f, err := os.Open(*inPath)
@@ -1039,40 +1285,74 @@ func cmdImport(ctx context.Context, repo, db string, args []string, stdin io.Rea
 		defer f.Close()
 		r = f
 	}
-	stats, err := svc.ImportJSONL(ctx, r, *allowRedact)
-	if err != nil {
-		return err
-	}
-	if *asJSON {
-		return writeJSON(stdout, stats)
-	}
-	fmt.Fprintf(stdout, "Import complete: imported=%d updated=%d edges=%d skipped=%d rejected=%d\n",
-		stats.Imported, stats.Updated, stats.EdgesImported, stats.Skipped, stats.Rejected)
-	return nil
-}
-
-func cmdSync(ctx context.Context, repo, db string, args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
-		return errors.New("usage: engram sync <push|pull> [--ledger] [flags]")
-	}
-	action := args[0]
-	fs := newFS("sync "+action, stderr)
-	fs.StringVar(&repo, "repo", repo, "Git repository directory")
-	fs.StringVar(&db, "db", db, "Override SQLite database path")
-	useLedger := fs.Bool("ledger", false, "Use repo-tracked .engram/ledger.jsonl instead of refs/notes/engram")
-	allowRedact := fs.Bool("redact", false, "Redact non-PEM credentials on pull")
-	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
-		return err
-	}
 	svc, err := service.Open(ctx, repo, db)
 	if err != nil {
 		return err
 	}
 	defer svc.Close()
 
-	switch action {
-	case "push":
+	stats, err := svc.ImportJSONL(ctx, r, *allowRedact)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if err := writeJSON(stdout, stats); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(stdout, "Import complete: imported=%d updated=%d edges=%d skipped=%d rejected=%d\n",
+			stats.Imported, stats.Updated, stats.EdgesImported, stats.Skipped, stats.Rejected)
+	}
+	if stats.Rejected > 0 {
+		nothingAccepted := stats.Imported == 0 && stats.Updated == 0 && stats.EdgesImported == 0 && stats.Skipped == 0
+		if *strict || nothingAccepted {
+			return exitError{code: 1, msg: fmt.Sprintf("error: import rejected %d line(s) (malformed, out of scope, or blocked by the secret firewall)", stats.Rejected)}
+		}
+		fmt.Fprintf(stderr, "warning: import rejected %d line(s); re-run with --strict to fail on rejections\n", stats.Rejected)
+	}
+	return nil
+}
+
+const syncHelp = `Usage: engram sync <push|pull> [--ledger] [--redact] [--json]
+
+  push   Write all records + edges to refs/notes/engram (or .engram/ledger.jsonl with --ledger)
+  pull   Merge records + edges from refs/notes/engram (or .engram/ledger.jsonl with --ledger)
+`
+
+func cmdSync(ctx context.Context, repo, db string, args []string, stdout, stderr io.Writer) error {
+	fs := newFS("sync", stderr)
+	fs.StringVar(&repo, "repo", repo, "Git repository directory")
+	fs.StringVar(&db, "db", db, "Override SQLite database path")
+	useLedger := fs.Bool("ledger", false, "Use repo-tracked .engram/ledger.jsonl instead of refs/notes/engram")
+	allowRedact := fs.Bool("redact", false, "Redact non-PEM credentials on pull")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		var hr helpRequest
+		if errors.As(err, &hr) {
+			hr.text = syncHelp
+			return hr
+		}
+		return err
+	}
+	if len(pos) == 0 {
+		return usageErr("usage: engram sync <push|pull> [--ledger] [flags]")
+	}
+	if len(pos) > 1 {
+		return usageErr("sync: unexpected argument %q", pos[1])
+	}
+	action := pos[0]
+	if action != "push" && action != "pull" {
+		return usageErr("unknown sync action %q (expected push or pull)", action)
+	}
+
+	svc, err := service.Open(ctx, repo, db)
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+
+	if action == "push" {
 		if *useLedger {
 			n, lp, err := svc.SyncLedgerPush(ctx)
 			if err != nil {
@@ -1093,35 +1373,70 @@ func cmdSync(ctx context.Context, repo, db string, args []string, stdout, stderr
 		}
 		fmt.Fprintf(stdout, "Synced %d record(s) to refs/notes/engram on HEAD\n", n)
 		return nil
-	case "pull":
-		var st service.ImportStats
-		var err error
-		if *useLedger {
-			st, err = svc.SyncLedgerPull(ctx, *allowRedact)
-		} else {
-			st, err = svc.SyncNotesPull(ctx, *allowRedact)
-		}
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return writeJSON(stdout, st)
-		}
-		fmt.Fprintf(stdout, "Pulled sync ledger: imported=%d updated=%d edges=%d skipped=%d rejected=%d\n",
-			st.Imported, st.Updated, st.EdgesImported, st.Skipped, st.Rejected)
-		return nil
-	default:
-		return fmt.Errorf("unknown sync action %q (expected push or pull)", action)
 	}
+
+	var st service.ImportStats
+	if *useLedger {
+		st, err = svc.SyncLedgerPull(ctx, *allowRedact)
+	} else {
+		st, err = svc.SyncNotesPull(ctx, *allowRedact)
+	}
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(stdout, st)
+	}
+	fmt.Fprintf(stdout, "Pulled sync ledger: imported=%d updated=%d edges=%d skipped=%d rejected=%d\n",
+		st.Imported, st.Updated, st.EdgesImported, st.Skipped, st.Rejected)
+	return nil
+}
+
+const hookHelp = `Usage: engram hook <action> [flags]
+
+Actions:
+  extract [ref]   Import Engram-* commit trailers from ref (default HEAD) [--redact] [--json]
+  snippet         Print a non-invasive Git post-commit snippet
+  agent <target>  Print agent integration snippet (claude|agy|cursor|codex|git)
+`
+
+const hookAgentHelp = `Usage: engram hook agent <claude|agy|cursor|codex|git>
+`
+
+const hookSnippetHelp = `Usage: engram hook snippet
+`
+
+const hookExtractHelp = `Usage: engram hook extract [ref] [--redact] [--json]
+`
+
+// withHelpText attaches text to a helpRequest error (leaving other errors untouched).
+func withHelpText(err error, text string) error {
+	var hr helpRequest
+	if errors.As(err, &hr) {
+		hr.text = text
+		return hr
+	}
+	return err
 }
 
 func cmdHook(ctx context.Context, repo, db string, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: engram hook <extract|snippet|agent> [flags]")
+		return usageErr("usage: engram hook <extract|snippet|agent> [flags]")
 	}
 	action := args[0]
+	if isHelpArg(action) {
+		return helpRequest{text: hookHelp}
+	}
 	switch action {
 	case "snippet":
+		fs := newFS("hook snippet", stderr)
+		pos, err := parseInterspersed(fs, args[1:])
+		if err != nil {
+			return withHelpText(err, hookSnippetHelp)
+		}
+		if len(pos) > 0 {
+			return usageErr("hook snippet: unexpected argument %q", pos[0])
+		}
 		fmt.Fprint(stdout, `# Non-invasive Git post-commit snippet (never overrides core.hooksPath):
 if command -v engram >/dev/null 2>&1; then
   engram hook extract HEAD >/dev/null 2>&1 || true
@@ -1132,10 +1447,15 @@ fi
 `)
 		return nil
 	case "agent":
-		if len(args) < 2 {
-			return errors.New("usage: engram hook agent <claude|agy|cursor|codex|git>")
+		fs := newFS("hook agent", stderr)
+		pos, err := parseInterspersed(fs, args[1:])
+		if err != nil {
+			return withHelpText(err, hookAgentHelp)
 		}
-		return printAgentHookSnippet(strings.ToLower(strings.TrimSpace(args[1])), stdout)
+		if len(pos) != 1 {
+			return usageErr("usage: engram hook agent <claude|agy|cursor|codex|git>")
+		}
+		return printAgentHookSnippet(strings.ToLower(strings.TrimSpace(pos[0])), stdout)
 	case "extract":
 		fs := newFS("hook extract", stderr)
 		fs.StringVar(&repo, "repo", repo, "Git repository directory")
@@ -1144,10 +1464,13 @@ fi
 		asJSON := fs.Bool("json", false, "Output JSON")
 		pos, err := parseInterspersed(fs, args[1:])
 		if err != nil {
-			return err
+			return withHelpText(err, hookExtractHelp)
+		}
+		if len(pos) > 1 {
+			return usageErr("hook extract: unexpected argument %q", pos[1])
 		}
 		ref := "HEAD"
-		if len(pos) > 0 {
+		if len(pos) == 1 {
 			ref = pos[0]
 		}
 		svc, err := service.Open(ctx, repo, db)
@@ -1161,12 +1484,15 @@ fi
 			return err
 		}
 		if *asJSON {
+			if recs == nil {
+				recs = []memory.Record{}
+			}
 			return writeJSON(stdout, recs)
 		}
 		fmt.Fprintf(stdout, "Extracted %d memory record(s) from %s\n", len(recs), ref)
 		return nil
 	default:
-		return fmt.Errorf("unknown hook action %q (expected extract, snippet, or agent)", action)
+		return usageErr("unknown hook action %q (expected extract, snippet, or agent)", action)
 	}
 }
 
@@ -1212,7 +1538,7 @@ fi
 `)
 		return nil
 	default:
-		return fmt.Errorf("unknown agent target %q (supported: claude, agy, cursor, codex, git)", target)
+		return usageErr("unknown agent target %q (supported: claude, agy, cursor, codex, git)", target)
 	}
 }
 
@@ -1220,25 +1546,34 @@ func cmdMCP(ctx context.Context, repo, db string, args []string, stderr io.Write
 	fs := newFS("mcp", stderr)
 	fs.StringVar(&repo, "repo", repo, "Default Git repository directory")
 	fs.StringVar(&db, "db", db, "Override SQLite database path")
-	if err := fs.Parse(args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	return mcpserver.RunStdio(ctx, mcpserver.Config{
+	err := mcpserver.RunStdio(ctx, mcpserver.Config{
 		DefaultWorkDir: repo,
 		DBOverride:     db,
 	})
+	if err != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ctx.Err())) {
+		// SIGINT/SIGTERM-driven shutdown (main cancels ctx) is a clean exit, not a failure.
+		return nil
+	}
+	return err
 }
 
-func cmdMCPConfig(args []string, stdout, stderr io.Writer) error {
+func cmdMCPConfig(globalRepo, globalDB string, args []string, stdout, stderr io.Writer) error {
 	fs := newFS("mcp-config", stderr)
 	bin := fs.String("binary", "engram", "Path to engram binary")
-	repo := fs.String("repo", "", "Optional default --repo path")
-	if err := fs.Parse(args); err != nil {
+	repo := fs.String("repo", globalRepo, "Optional default --repo path")
+	db := fs.String("db", globalDB, "Optional default --db path")
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	mcpArgs := []string{"mcp"}
 	if strings.TrimSpace(*repo) != "" {
 		mcpArgs = append(mcpArgs, "--repo", strings.TrimSpace(*repo))
+	}
+	if strings.TrimSpace(*db) != "" {
+		mcpArgs = append(mcpArgs, "--db", strings.TrimSpace(*db))
 	}
 	cfg := map[string]any{
 		"mcpServers": map[string]any{

@@ -2,6 +2,8 @@ package memory
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"path"
 	"strings"
 	"time"
@@ -133,6 +135,24 @@ type Edge struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// ValidAt reports whether the edge was valid at point-in-time t.
+func (e Edge) ValidAt(t time.Time) bool {
+	if t.IsZero() {
+		return e.ValidTo.IsZero()
+	}
+	vf := e.ValidFrom
+	if vf.IsZero() {
+		vf = e.CreatedAt
+	}
+	if !vf.IsZero() && t.Before(vf) {
+		return false
+	}
+	if !e.ValidTo.IsZero() && !t.Before(e.ValidTo) {
+		return false
+	}
+	return true
+}
+
 // Record represents a Git-anchored, bi-temporal engineering fact.
 type Record struct {
 	ID             string         `json:"id"`
@@ -177,18 +197,25 @@ type ConflictHint struct {
 	Suggestion   string   `json:"suggestion"`
 }
 
-// NormalizePath cleans a repository-relative path or glob to slash form without leading "./".
+// NormalizePath cleans a repository-relative path or glob to slash form without leading "/" or "./".
 func NormalizePath(p string) string {
 	p = strings.TrimSpace(p)
 	p = strings.ReplaceAll(p, "\\", "/")
-	for strings.HasPrefix(p, "./") {
-		p = strings.TrimPrefix(p, "./")
+	for {
+		switch {
+		case strings.HasPrefix(p, "./"):
+			p = strings.TrimPrefix(p, "./")
+		case strings.HasPrefix(p, "/"):
+			p = strings.TrimPrefix(p, "/")
+		default:
+			goto trimmed
+		}
 	}
-	p = strings.TrimPrefix(p, "/")
+trimmed:
 	if p == "" {
 		return ""
 	}
-	if strings.ContainsAny(p, "*?[") {
+	if strings.ContainsAny(p, "*?[{") {
 		for strings.Contains(p, "//") {
 			p = strings.ReplaceAll(p, "//", "/")
 		}
@@ -199,6 +226,29 @@ func NormalizePath(p string) string {
 		return "**"
 	}
 	return cleaned
+}
+
+// ValidateRepoPath verifies that raw is a non-empty repository-relative path or glob
+// with no leading slash and no parent-directory traversal escaping the repository root.
+func ValidateRepoPath(raw string) error {
+	trimmed := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if trimmed == "" {
+		return errors.New("path must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		return errors.New("path must be repository-relative (no leading slash)")
+	}
+	norm := NormalizePath(trimmed)
+	if norm == "" {
+		return errors.New("path must not be empty")
+	}
+	if strings.HasPrefix(norm, "/") {
+		return errors.New("path must be repository-relative (no leading slash)")
+	}
+	if norm == ".." || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/../") || strings.HasSuffix(norm, "/..") {
+		return errors.New("path must not escape repository root")
+	}
+	return nil
 }
 
 // NormalizeList trims, deduplicates, and drops empty strings while preserving order.
@@ -240,23 +290,24 @@ func (r Record) Validate() error {
 		return errors.New("at least one path glob anchor is required")
 	}
 	for _, p := range r.PathGlobs {
-		norm := NormalizePath(p)
-		if norm == "" {
-			return errors.New("path glob must not be empty")
-		}
-		if norm == ".." || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/../") {
-			return errors.New("path glob must not escape repository root")
+		if err := ValidateRepoPath(p); err != nil {
+			return fmt.Errorf("path glob %q: %w", p, err)
 		}
 	}
-	if r.Confidence < 0 || r.Confidence > 1 {
+	for _, anc := range r.SymbolAnchors {
+		if err := ValidateRepoPath(anc.Path); err != nil {
+			return fmt.Errorf("symbol anchor path %q: %w", anc.Path, err)
+		}
+	}
+	if math.IsNaN(r.Confidence) || math.IsInf(r.Confidence, 0) || r.Confidence < 0 || r.Confidence > 1 {
 		return errors.New("confidence must be within [0, 1]")
 	}
 	return nil
 }
 
-// EffectiveConfidence returns normalized confidence defaulting to 1.0 when unset.
+// EffectiveConfidence returns normalized confidence defaulting to 1.0 when unset or non-finite.
 func (r Record) EffectiveConfidence() float64 {
-	if r.Confidence <= 0 {
+	if math.IsNaN(r.Confidence) || math.IsInf(r.Confidence, 0) || r.Confidence <= 0 {
 		return 1.0
 	}
 	if r.Confidence > 1.0 {
