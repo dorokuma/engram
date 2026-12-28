@@ -6,9 +6,7 @@
   <img alt="engram：锚定在 Git 上的记忆星图，合入前亮出铁律" src="assets/hero-dark.svg" width="100%">
 </picture>
 
-# engram
-
-**锚定在 Git 提交与代码符号上的本地记忆库和 PR 变更守卫，帮助 AI 编程助手记住关键决策、避免重复犯错。**
+<p align="center"><strong>锚定在 Git 提交与代码符号上的本地记忆库和 PR 变更守卫，帮助 AI 编程助手记住关键决策、避免重复犯错。</strong></p>
 
 [English](README.md) · **简体中文**
 

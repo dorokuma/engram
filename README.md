@@ -6,9 +6,7 @@
   <img alt="engram: memory anchored to Git, guardrails before merge" src="assets/hero-dark.svg" width="100%">
 </picture>
 
-# engram
-
-**Local Git-anchored memory store and PR diff guard that keeps AI coding agents from repeating past mistakes or breaking invariants.**
+<p align="center"><strong>Local Git-anchored memory store and PR diff guard that keeps AI coding agents from repeating past mistakes or breaking invariants.</strong></p>
 
 **English** · [简体中文](README.zh-CN.md)
 
