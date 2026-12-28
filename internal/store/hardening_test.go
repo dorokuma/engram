@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1209,5 +1210,48 @@ func TestBusyRetryAndCorruptRowSurfacing(t *testing.T) {
 	}
 	if _, err := st.Get(ctx, "r1", r.ID); err == nil {
 		t.Fatal("expected Get/scanRecord to return error on corrupt JSON")
+	}
+}
+
+// TestReadOnlyQueryImmutableContract pins the DSN contract of readOnlyQuery: immutable=1 is only
+// used for a quiescent store with no non-empty -wal and no -shm; any existing -shm (active
+// wal-index) or non-empty -wal (un-checkpointed frames) falls back to plain mode=ro.
+func TestReadOnlyQueryImmutableContract(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "engram.db")
+	if err := os.WriteFile(dbPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Quiescent: neither -wal nor -shm exists -> immutable=1 for strict zero-side-effect reads.
+	if q := readOnlyQuery(dbPath); !strings.Contains(q, "mode=ro") || !strings.Contains(q, "immutable=1") || !strings.Contains(q, "query_only(1)") {
+		t.Fatalf("quiescent readOnlyQuery must carry mode=ro&immutable=1 and query_only(1), got %q", q)
+	}
+
+	// 2. An existing -shm (even with a 0-byte -wal) means an active wal-index: no immutable=1.
+	if err := os.WriteFile(dbPath+"-wal", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath+"-shm", []byte("wal-index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if q := readOnlyQuery(dbPath); strings.Contains(q, "immutable=1") || !strings.Contains(q, "mode=ro") || !strings.Contains(q, "query_only(1)") {
+		t.Fatalf("existing -shm must force mode=ro without immutable=1, got %q", q)
+	}
+
+	// 3. A 0-byte -wal with no -shm is still quiescent -> immutable=1.
+	if err := os.Remove(dbPath + "-shm"); err != nil {
+		t.Fatal(err)
+	}
+	if q := readOnlyQuery(dbPath); !strings.Contains(q, "immutable=1") {
+		t.Fatalf("empty -wal with no -shm is quiescent and must keep immutable=1, got %q", q)
+	}
+
+	// 4. A non-empty -wal (even without -shm) holds un-checkpointed frames -> plain mode=ro.
+	if err := os.WriteFile(dbPath+"-wal", []byte("frame"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if q := readOnlyQuery(dbPath); strings.Contains(q, "immutable=1") || !strings.Contains(q, "mode=ro") {
+		t.Fatalf("non-empty -wal must force mode=ro without immutable=1, got %q", q)
 	}
 }

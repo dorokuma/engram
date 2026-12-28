@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1222,5 +1223,199 @@ func TestHardeningDriftCacheKeyAndNonNilSlices(t *testing.T) {
 	}
 	if dMissing.Level != memory.FreshnessStale || len(dMissing.DeletedPaths) == 0 {
 		t.Fatalf("cache collision! expected missing [a, b.go] to be stale with DeletedPaths, got %+v", dMissing)
+	}
+}
+
+// 10. [read-only] A read-only Service must never backfill missing vectors: the write path
+// (Record/Init) still embeds-and-stores, while OpenReadOnly handles skip PutVector entirely.
+func TestReadOnlyServiceSkipsVectorBackfill(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+
+	svc, err := Open(ctx, repoDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Record(ctx, RecordInput{
+		Kind:      memory.KindInvariant,
+		Summary:   "Vector backfill probe record",
+		PathGlobs: []string{"pkg/**"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := svc.DBPath()
+	_ = svc.Close()
+
+	// Drop every stored vector so the record is missing one.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DELETE FROM record_vectors`); err != nil {
+		t.Fatalf("delete vector rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	roSvc, err := OpenReadOnly(ctx, repoDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roSvc.Close()
+	n, model, err := roSvc.backfillMissingVectors(ctx)
+	if err != nil {
+		t.Fatalf("read-only backfill must not fail: %v", err)
+	}
+	if n != 0 || model != roSvc.EmbedderName() {
+		t.Fatalf("read-only backfill must be a no-op returning (0, embedder=%q), got n=%d model=%q",
+			roSvc.EmbedderName(), n, model)
+	}
+
+	// The writable path still backfills the same missing vector.
+	rwSvc, err := Open(ctx, repoDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rwSvc.Close()
+	nRW, _, err := rwSvc.backfillMissingVectors(ctx)
+	if err != nil || nRW != 1 {
+		t.Fatalf("writable backfill must still store the missing vector, got n=%d err=%v", nRW, err)
+	}
+}
+
+// 11. [read-only] Records written while the repository was unborn live under FallbackRepoID;
+// after the first commit a read-only handle must still see them, without migrating rows or
+// writing repo_id (zero DB bytes, directory entries, and repo_id change).
+func TestReadOnlyUnbornFirstCommitVisibility(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "unborn-ro")
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "main.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unborn repository: no repo_id is persisted and the record lands under FallbackRepoID.
+	rwSvc, err := Open(ctx, dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := rwSvc.DBPath()
+	engramDir := filepath.Dir(dbPath)
+	unbornRepoID := rwSvc.Repo().RepoID
+	rec, err := rwSvc.Record(ctx, RecordInput{
+		Kind:      memory.KindInvariant,
+		Summary:   "UNBORN_FIRST_COMMIT_INVARIANT",
+		PathGlobs: []string{"pkg/main.go"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rwSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first commit switches RepoID from FallbackRepoID to the root-commit seed.
+	gitExec(t, dir, "add", "-A")
+	gitExec(t, dir, "commit", "-m", "chore: first commit")
+	discovered, err := gitctx.DiscoverReadOnly(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if discovered.HeadSHA == "" || discovered.RepoID == discovered.FallbackRepoID {
+		t.Fatalf("fixture precondition: post-commit RepoID must differ from the unborn fallback, got %+v", discovered)
+	}
+
+	repoIDPath := filepath.Join(engramDir, "repo_id")
+	if _, err := os.Stat(repoIDPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture precondition: repo_id must not exist yet (err=%v)", err)
+	}
+	beforeDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEntries, err := os.ReadDir(engramDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	roSvc, err := OpenReadOnly(ctx, dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roSvc.Close()
+
+	if got := roSvc.Repo().RepoID; got != unbornRepoID {
+		t.Fatalf("read-only handle must bind the unborn FallbackRepoID %q in memory, got %q", unbornRepoID, got)
+	}
+	got, err := roSvc.Get(ctx, rec.Record.ID)
+	if err != nil || got.Summary != "UNBORN_FIRST_COMMIT_INVARIANT" {
+		t.Fatalf("read-only Get must return the pre-commit record, got %+v err=%v", got, err)
+	}
+	listed, err := roSvc.List(ctx, store.ListFilter{})
+	if err != nil || len(listed) != 1 || listed[0].Summary != "UNBORN_FIRST_COMMIT_INVARIANT" {
+		t.Fatalf("read-only List must return the pre-commit record, got %+v err=%v", listed, err)
+	}
+	recalled, err := roSvc.Recall(ctx, RecallInput{Paths: []string{"pkg/main.go"}})
+	if err != nil || len(recalled.Records) != 1 || recalled.Records[0].Record.Summary != "UNBORN_FIRST_COMMIT_INVARIANT" {
+		t.Fatalf("read-only Recall must return the pre-commit record, got %+v err=%v", recalled, err)
+	}
+	primed, err := roSvc.Prime(ctx, DefaultPrimeMaxTokens)
+	if err != nil || primed.ActiveCount != 1 {
+		t.Fatalf("read-only Prime must count the pre-commit record, got %+v err=%v", primed, err)
+	}
+	batch, err := roSvc.BatchGet(ctx, []string{rec.Record.ID})
+	if err != nil || len(batch) != 1 || batch[0].Record.Summary != "UNBORN_FIRST_COMMIT_INVARIANT" {
+		t.Fatalf("read-only BatchGet must return the pre-commit record, got %+v err=%v", batch, err)
+	}
+	timeline, err := roSvc.Timeline(ctx, TimelineInput{AnchorID: rec.Record.ID})
+	if err != nil || len(timeline) != 1 || timeline[0].Record.Summary != "UNBORN_FIRST_COMMIT_INVARIANT" {
+		t.Fatalf("read-only Timeline must return the pre-commit record, got %+v err=%v", timeline, err)
+	}
+	graph, err := roSvc.Graph(ctx, rec.Record.ID, 1)
+	if err != nil || len(graph.Nodes) != 1 || graph.Nodes[0].Summary != "UNBORN_FIRST_COMMIT_INVARIANT" {
+		t.Fatalf("read-only Graph must return the pre-commit record, got %+v err=%v", graph, err)
+	}
+	audit, err := roSvc.Audit(ctx, false)
+	if err != nil || audit.TotalActive != 1 {
+		t.Fatalf("read-only Audit must count the pre-commit record, got %+v err=%v", audit, err)
+	}
+	// Dirty the anchored file so check_diff has a real diff channel to match against.
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "main.go"), []byte("package pkg\n\nfunc edited() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := roSvc.CheckDiff(ctx, CheckDiffInput{})
+	if err != nil || diff.TotalMatched != 1 || len(diff.Invariants) != 1 {
+		t.Fatalf("read-only CheckDiff must match the pre-commit record, got %+v err=%v", diff, err)
+	}
+
+	// Not a single byte, entry, or repo_id file may have been written by the read-only path.
+	afterDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterDB) != string(beforeDB) {
+		t.Fatalf("read-only open/reads mutated the database: %d -> %d bytes", len(beforeDB), len(afterDB))
+	}
+	afterEntries, err := os.ReadDir(engramDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("read-only open/reads changed store entries: %d -> %d", len(beforeEntries), len(afterEntries))
+	}
+	for i := range beforeEntries {
+		if beforeEntries[i].Name() != afterEntries[i].Name() {
+			t.Fatalf("read-only open/reads changed store entry %d: %q -> %q", i, beforeEntries[i].Name(), afterEntries[i].Name())
+		}
+	}
+	if _, err := os.Stat(repoIDPath); !os.IsNotExist(err) {
+		t.Fatalf("read-only open created %s (stat err=%v)", repoIDPath, err)
+	}
+	if got := roSvc.Repo().RepoID; got != unbornRepoID {
+		t.Fatalf("read-only reads rebased RepoID from %q to %q", unbornRepoID, got)
 	}
 }

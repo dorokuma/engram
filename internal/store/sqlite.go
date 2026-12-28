@@ -120,18 +120,8 @@ func OpenWithOptions(dbPath string, opts OpenOptions) (*Store, error) {
 	// Reject symlinked store components before any MkdirAll/Chmod/Open: a swapped
 	// <commonDir>/engram directory or engram.db file must never redirect chmod, the init lock,
 	// or the database itself to a path outside the repository.
-	if err := rejectSymlinkComponent(dir, "engram store directory"); err != nil {
+	if err := rejectStoreSymlinkComponents(dbPath); err != nil {
 		return nil, err
-	}
-	for _, p := range []struct{ path, what string }{
-		{dbPath, "engram database file"},
-		{dbPath + ".init.lock", "engram init lock"},
-		{dbPath + "-wal", "engram WAL sidecar"},
-		{dbPath + "-shm", "engram SHM sidecar"},
-	} {
-		if err := rejectSymlinkComponent(p.path, p.what); err != nil {
-			return nil, err
-		}
 	}
 	_, statErr := os.Stat(dir)
 	dirExisted := statErr == nil
@@ -177,11 +167,39 @@ func OpenWithOptions(dbPath string, opts OpenOptions) (*Store, error) {
 	return s, nil
 }
 
-// OpenReadOnly opens an existing SQLite database strictly in read-only mode without creating files,
-// modifying permissions, or running schema migrations.
+// rejectStoreSymlinkComponents rejects symlinked store components (the engram directory plus the
+// database file, init lock, and WAL/SHM sidecars) so no open path can be redirected outside the
+// repository. Both OpenWithOptions and OpenReadOnly run it before touching the filesystem.
+func rejectStoreSymlinkComponents(dbPath string) error {
+	if err := rejectSymlinkComponent(filepath.Dir(dbPath), "engram store directory"); err != nil {
+		return err
+	}
+	for _, p := range []struct{ path, what string }{
+		{dbPath, "engram database file"},
+		{dbPath + ".init.lock", "engram init lock"},
+		{dbPath + "-wal", "engram WAL sidecar"},
+		{dbPath + "-shm", "engram SHM sidecar"},
+	} {
+		if err := rejectSymlinkComponent(p.path, p.what); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// OpenReadOnly opens an existing SQLite database strictly in read-only mode without creating the
+// store directory, database file, or init lock, without modifying permissions, and without running
+// schema migrations. Its sidecar contract matches readOnlyQuery: a quiescent store (no non-empty
+// -wal and no -shm) opens with mode=ro&immutable=1 for strictly zero on-disk effect, while a
+// non-empty -wal or any -shm uses plain mode=ro and honours WAL locking; a crash-left non-empty
+// -wal without -shm may rebuild the -shm per SQLite's WAL protocol, and a non-writable directory
+// fails closed with an error.
 func OpenReadOnly(dbPath string) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("database path must not be empty")
+	}
+	if err := rejectStoreSymlinkComponents(dbPath); err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("stat sqlite db: %w", err)
@@ -210,7 +228,7 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 func sqliteDSN(dbPath string, readOnly bool) string {
 	rawQuery := "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	if readOnly {
-		rawQuery = "mode=ro&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=query_only(1)"
+		rawQuery = readOnlyQuery(dbPath)
 	}
 	p := dbPath
 	if abs, err := filepath.Abs(dbPath); err == nil {
@@ -224,6 +242,41 @@ func sqliteDSN(dbPath string, readOnly bool) string {
 		RawQuery: rawQuery,
 	}
 	return u.String()
+}
+
+// readOnlyQuery returns the URI parameters for a strictly read-only connection. Both variants
+// carry mode=ro (no writes at the VFS layer) and query_only(1) (no writes at the SQL layer).
+//
+// The exact contract is:
+//   - Quiescent store: no non-empty -wal and no -shm -> mode=ro&immutable=1. SQLite treats the
+//     database file as unchanging media, so no lock, no sidecar, and no directory entry is ever
+//     created or rewritten — the strict zero-on-disk-effect path for --read-only.
+//   - Active or pending WAL: a non-empty -wal (un-checkpointed committed frames) or any existing
+//     -shm (a live connection holds the wal-index) -> plain mode=ro, so SQLite honours WAL locking
+//     and reads every committed frame instead of silently serving a stale immutable snapshot. When
+//     only a crash-left non-empty -wal exists without -shm, SQLite rebuilds the -shm per the WAL
+//     protocol; in a non-writable directory that fails closed with an error rather than returning
+//     stale data.
+func readOnlyQuery(dbPath string) string {
+	const pragmas = "&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=query_only(1)"
+	if hasActiveOrPendingWAL(dbPath) {
+		return "mode=ro" + pragmas
+	}
+	return "mode=ro&immutable=1" + pragmas
+}
+
+// hasActiveOrPendingWAL reports whether SQLite must take the WAL read path instead of immutable=1:
+// a non-empty -wal holds committed frames the main database file does not have yet, and any -shm
+// (regardless of size) means a live connection owns the wal-index, so skipping WAL locking could
+// observe a torn read or a stale snapshot while a writer checkpoints.
+func hasActiveOrPendingWAL(dbPath string) bool {
+	if fi, err := os.Stat(dbPath + "-wal"); err == nil && fi.Size() > 0 {
+		return true
+	}
+	if _, err := os.Stat(dbPath + "-shm"); err == nil {
+		return true
+	}
+	return false
 }
 
 // rejectSymlinkComponent rejects a path whose final component is a symbolic link, so a swapped
@@ -1418,7 +1471,8 @@ func (s *Store) Reanchor(ctx context.Context, repoID, id, commitSHA, branchHint 
 
 // RecordAccess increments access_count and updates last_recalled_at for recalled record IDs.
 func (s *Store) RecordAccess(ctx context.Context, repoID string, ids []string) error {
-	if len(ids) == 0 {
+	if len(ids) == 0 || s.readOnly {
+		// A read-only store must never attempt a write, not even the ignored access telemetry.
 		return nil
 	}
 	nowStr := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)

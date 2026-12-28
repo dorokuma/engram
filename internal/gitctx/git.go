@@ -41,8 +41,20 @@ func (r RepoInfo) StorePath() string {
 }
 
 // Discover resolves the Git repository containing startDir, supporting linked worktrees
-// and unborn repositories without commits.
+// and unborn repositories without commits. It persists the canonical repo_id under
+// <CommonDir>/engram when that directory already exists.
 func Discover(ctx context.Context, startDir string) (RepoInfo, error) {
+	return discover(ctx, startDir, true)
+}
+
+// DiscoverReadOnly resolves Git metadata exactly like Discover but never writes
+// <CommonDir>/engram/repo_id, so read-only callers (MCP --read-only) leave zero filesystem
+// side effects behind. The computed RepoID is identical either way.
+func DiscoverReadOnly(ctx context.Context, startDir string) (RepoInfo, error) {
+	return discover(ctx, startDir, false)
+}
+
+func discover(ctx context.Context, startDir string, persistRepoID bool) (RepoInfo, error) {
 	if strings.TrimSpace(startDir) == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -89,7 +101,7 @@ func Discover(ctx context.Context, startDir string) (RepoInfo, error) {
 		}
 	}
 
-	repoID := computeRepoID(ctx, worktreeRoot, commonDir, headSHA)
+	repoID := computeRepoID(ctx, worktreeRoot, commonDir, headSHA, persistRepoID)
 	fallbackID := hashRepoSeed(commonDir)
 
 	return RepoInfo{
@@ -115,7 +127,7 @@ func resolveGitPath(base, p string) string {
 	return p
 }
 
-func computeRepoID(ctx context.Context, worktreeRoot, commonDir, headSHA string) string {
+func computeRepoID(ctx context.Context, worktreeRoot, commonDir, headSHA string, persistRepoID bool) string {
 	if persisted, err := ReadPersistedRepoID(commonDir); err == nil && persisted != "" {
 		return persisted
 	}
@@ -133,7 +145,7 @@ func computeRepoID(ctx context.Context, worktreeRoot, commonDir, headSHA string)
 	// Persist canonical repo_id once the repository has at least one commit and
 	// <CommonDir>/engram already exists (avoids creating directories on read-only Discover
 	// and preserves unborn-repo -> first-commit migration).
-	if headSHA != "" {
+	if headSHA != "" && persistRepoID {
 		_ = PersistRepoID(commonDir, id)
 	}
 	return id

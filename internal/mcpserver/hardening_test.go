@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -667,5 +668,634 @@ func TestHardeningMCPEnumsMiddlewareAndReadOnlyDoctor(t *testing.T) {
 	out, depth := unwrapArgString(doubleWrapped)
 	if depth != 2 || string(out) != `{"action":"audit"}` {
 		t.Fatalf("expected double-wrapped JSON object to unwrap cleanly, got depth=%d out=%s", depth, string(out))
+	}
+}
+
+// readOnlyStoreDir returns the shared engram store directory of a test repository.
+func readOnlyStoreDir(repo string) string {
+	return filepath.Join(repo, ".git", "engram")
+}
+
+// storeDirEntries returns the comma-joined directory entry names of dir ("" when absent).
+func storeDirEntries(t *testing.T, dir string) string {
+	t.Helper()
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatalf("read store dir %s: %v", dir, err)
+	}
+	names := make([]string, 0, len(list))
+	for _, e := range list {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, ",")
+}
+
+// filePerm returns the permission bits of path, or 0 when the path does not exist.
+func filePerm(path string) os.FileMode {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.Mode().Perm()
+}
+
+// storeStateSnapshot captures the observable on-disk state of an engram store so a read-only call
+// can be proven to leave every byte, permission, and directory entry untouched.
+type storeStateSnapshot struct {
+	entries    string
+	dirPerm    os.FileMode
+	dbPerm     os.FileMode
+	dbBytes    string
+	repoID     string
+	repoIDInfo os.FileInfo
+}
+
+func snapshotStoreState(t *testing.T, engramDir string) storeStateSnapshot {
+	t.Helper()
+	dbPath := filepath.Join(engramDir, "engram.db")
+	dbBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read database %s: %v", dbPath, err)
+	}
+	repoIDPath := filepath.Join(engramDir, "repo_id")
+	repoID, err := os.ReadFile(repoIDPath)
+	if err != nil {
+		t.Fatalf("read repo_id %s: %v", repoIDPath, err)
+	}
+	repoIDInfo, err := os.Stat(repoIDPath)
+	if err != nil {
+		t.Fatalf("stat repo_id %s: %v", repoIDPath, err)
+	}
+	return storeStateSnapshot{
+		entries:    storeDirEntries(t, engramDir),
+		dirPerm:    filePerm(engramDir),
+		dbPerm:     filePerm(dbPath),
+		dbBytes:    string(dbBytes),
+		repoID:     string(repoID),
+		repoIDInfo: repoIDInfo,
+	}
+}
+
+// assertStoreUnchanged fails when any captured byte, permission, inode, or entry moved.
+func assertStoreUnchanged(t *testing.T, engramDir string, before storeStateSnapshot) {
+	t.Helper()
+	after := snapshotStoreState(t, engramDir)
+	switch {
+	case after.dbBytes != before.dbBytes:
+		t.Fatalf("database mutated: %d -> %d bytes", len(before.dbBytes), len(after.dbBytes))
+	case after.repoID != before.repoID:
+		t.Fatalf("repo_id rewritten: %q -> %q", before.repoID, after.repoID)
+	case !os.SameFile(before.repoIDInfo, after.repoIDInfo):
+		t.Fatalf("repo_id replaced (temp file + rename) by a read-only call")
+	case after.entries != before.entries:
+		t.Fatalf("store directory entries changed: %q -> %q", before.entries, after.entries)
+	case after.dirPerm != before.dirPerm:
+		t.Fatalf("store dir chmodded: %v -> %v", before.dirPerm, after.dirPerm)
+	case after.dbPerm != before.dbPerm:
+		t.Fatalf("database chmodded: %v -> %v", before.dbPerm, after.dbPerm)
+	}
+}
+
+// 10. [read-only probe 1] --read-only on an uninitialized repository fails closed and never
+// creates <commonDir>/engram, the database, or any WAL/SHM/repo_id entry.
+func TestReadOnlyMCPUninitializedRepoCreatesNothing(t *testing.T) {
+	repo := initRepo(t)
+	engramDir := readOnlyStoreDir(repo)
+	if _, err := os.Stat(engramDir); !os.IsNotExist(err) {
+		t.Fatalf("fixture precondition: %s must not exist yet (err=%v)", engramDir, err)
+	}
+
+	sess := connectMCP(t, Config{DefaultWorkDir: repo, ReadOnly: true})
+	for _, args := range []map[string]any{
+		{"action": "prime"},
+		{"action": "recall", "paths": []string{"internal/api/handler.go"}},
+		{"action": "list"},
+		{"action": "audit"},
+		{"action": "consolidate"},
+		{"action": "check_diff"},
+	} {
+		res := callEngram(t, sess, args)
+		if !res.IsError || !strings.Contains(extractText(res), "read-only mode") {
+			t.Fatalf("%v on an uninitialized repo must be an isError read-only failure, got err=%v text=%s",
+				args["action"], res.IsError, extractText(res))
+		}
+	}
+	if _, err := os.Stat(engramDir); !os.IsNotExist(err) {
+		t.Fatalf("read-only calls created %s (entries=%s)", engramDir, storeDirEntries(t, engramDir))
+	}
+}
+
+// 11. [read-only probe 2] --read-only serves an initialized store without backfilling missing
+// vectors, migrating repo_id, or chmodding anything on disk.
+func TestReadOnlyMCPExistingStoreIsSideEffectFree(t *testing.T) {
+	repo := initRepo(t)
+	engramDir := readOnlyStoreDir(repo)
+	dbPath := filepath.Join(engramDir, "engram.db")
+
+	seed := connectMCP(t, Config{DefaultWorkDir: repo})
+	recRes := callEngram(t, seed, map[string]any{
+		"action": "record", "kind": "invariant",
+		"summary": "READONLY_SEED_INVARIANT", "paths": []string{"internal/api/**"},
+	})
+	if recRes.IsError {
+		t.Fatalf("seed record failed: %s", extractText(recRes))
+	}
+	id := extractMemID(extractText(recRes))
+	if id == "" {
+		t.Fatalf("seed record returned no id: %s", extractText(recRes))
+	}
+
+	// Drop every vector row so any read path that backfills would write to the store.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DELETE FROM record_vectors`); err != nil {
+		t.Fatalf("delete vector rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw handle: %v", err)
+	}
+	if _, err := os.Stat(dbPath + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("fixture precondition: -wal must be checkpointed away, stat err=%v", err)
+	}
+
+	// Loosen the store modes so any chmod by the read-only path is observable.
+	if err := os.Chmod(engramDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Make the diff channel of check_diff non-empty so it runs the full recall path.
+	if err := os.WriteFile(filepath.Join(repo, "internal", "api", "handler.go"), []byte("package api\n\nfunc Handle() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeState := snapshotStoreState(t, engramDir)
+
+	sess := connectMCP(t, Config{DefaultWorkDir: repo, ReadOnly: true})
+	// project_path is passed explicitly so repository resolution (and its repo_id handling) runs too.
+	reads := []map[string]any{
+		{"action": "recall", "paths": []string{"internal/api/handler.go"}, "project_path": repo},
+		{"action": "prime", "project_path": repo},
+		{"action": "consolidate", "apply": false, "project_path": repo},
+		{"action": "list", "project_path": repo},
+		{"action": "get", "id": id, "project_path": repo},
+		{"action": "timeline", "anchor_id": id, "project_path": repo},
+		{"action": "batch_get", "ids": []string{id}, "project_path": repo},
+		{"action": "graph", "id": id, "project_path": repo},
+		{"action": "check_diff", "project_path": repo},
+		{"action": "audit", "archive_merged_dead_ends": false, "project_path": repo},
+		{"action": "doctor", "fix": false, "project_path": repo},
+	}
+	for _, args := range reads {
+		if res := callEngram(t, sess, args); res.IsError {
+			t.Fatalf("%v must succeed in read-only mode, got: %s", args["action"], extractText(res))
+		}
+	}
+	recall := callEngram(t, sess, map[string]any{"action": "recall", "paths": []string{"internal/api/handler.go"}})
+	if recall.IsError || !strings.Contains(extractText(recall), "READONLY_SEED_INVARIANT") {
+		t.Fatalf("read-only recall must return the seeded record, got err=%v text=%s", recall.IsError, extractText(recall))
+	}
+
+	assertStoreUnchanged(t, engramDir, beforeState)
+
+	// No vector backfill and no schema drift happened behind the scenes.
+	rawAfter, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawAfter.Close()
+	var vectors int
+	var schemaVersion string
+	if err := rawAfter.QueryRow(`SELECT COUNT(*) FROM record_vectors`).Scan(&vectors); err != nil {
+		t.Fatalf("count vectors after read-only calls: %v", err)
+	}
+	if err := rawAfter.QueryRow(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).Scan(&schemaVersion); err != nil {
+		t.Fatalf("read schema_version after read-only calls: %v", err)
+	}
+	if vectors != 0 || schemaVersion != "3" {
+		t.Fatalf("read-only calls backfilled vectors (%d) or drifted schema_meta (%q)", vectors, schemaVersion)
+	}
+
+	// A store whose repo_id file is missing must not gain one from a read-only call: a
+	// re-persisted repo_id would silently rebind the store on the next writable open.
+	repoIDPath := filepath.Join(engramDir, "repo_id")
+	if err := os.Remove(repoIDPath); err != nil {
+		t.Fatal(err)
+	}
+	entriesWithoutRepoID := storeDirEntries(t, engramDir)
+	for _, args := range []map[string]any{
+		{"action": "prime", "project_path": repo},
+		{"action": "doctor", "project_path": repo},
+	} {
+		if res := callEngram(t, sess, args); res.IsError {
+			t.Fatalf("%v on a store without repo_id must still read, got: %s", args["action"], extractText(res))
+		}
+	}
+	if _, err := os.Stat(repoIDPath); !os.IsNotExist(err) {
+		t.Fatalf("read-only call created %s (stat err=%v)", repoIDPath, err)
+	}
+	if got := storeDirEntries(t, engramDir); got != entriesWithoutRepoID {
+		t.Fatalf("read-only call changed store entries: %q -> %q", entriesWithoutRepoID, got)
+	}
+}
+
+// 12. [read-only probe 3] Every write action and every mutating flag is refused before any
+// repository resolution, leaving an uninitialized repo empty and an initialized store intact.
+func TestReadOnlyMCPRejectsWriteActionsAndFlags(t *testing.T) {
+	repo := initRepo(t)
+	engramDir := readOnlyStoreDir(repo)
+	sess := connectMCP(t, Config{DefaultWorkDir: repo, ReadOnly: true})
+
+	refused := []map[string]any{
+		{"action": "record", "kind": "invariant", "summary": "RO_WRITE_PROBE", "paths": []string{"internal/api/**"}},
+		{"action": "link", "from_id": "mem_a", "relation": "relates_to", "to_id": "mem_b"},
+		{"action": "verify", "id": "mem_a"},
+		{"action": "supersede", "id": "mem_a", "new_id": "mem_b"},
+		{"action": "archive", "id": "mem_a"},
+		{"action": "sync_push"},
+		{"action": "sync_pull"},
+		{"action": "audit", "archive_merged_dead_ends": true},
+		{"action": "consolidate", "apply": true},
+		{"action": "doctor", "fix": true},
+		{"action": "delete"},
+	}
+
+	// Ordering proof: the gate fires before repository resolution, so an unusable project_path
+	// still yields the read-only refusal instead of a path error.
+	ordering := callEngram(t, sess, map[string]any{
+		"action": "record", "kind": "invariant", "summary": "RO_WRITE_PROBE",
+		"paths": []string{"internal/api/**"}, "project_path": "/nonexistent/read-only-probe",
+	})
+	if !ordering.IsError || !strings.Contains(extractText(ordering), "read-only mode") {
+		t.Fatalf("write action must be refused before project_path resolution, got err=%v text=%s",
+			ordering.IsError, extractText(ordering))
+	}
+	for _, args := range refused {
+		res := callEngram(t, sess, args)
+		if !res.IsError || !strings.Contains(extractText(res), "read-only mode") {
+			t.Fatalf("%v must be refused in read-only mode, got err=%v text=%s", args["action"], res.IsError, extractText(res))
+		}
+	}
+	if _, err := os.Stat(engramDir); !os.IsNotExist(err) {
+		t.Fatalf("refused write actions created %s (entries=%s)", engramDir, storeDirEntries(t, engramDir))
+	}
+
+	// Against an initialized store the same refusals must leave every byte and mode intact.
+	seed := connectMCP(t, Config{DefaultWorkDir: repo})
+	if res := callEngram(t, seed, map[string]any{
+		"action": "record", "kind": "invariant", "summary": "RO_SEED_KEEP", "paths": []string{"internal/api/**"},
+	}); res.IsError {
+		t.Fatalf("seed record failed: %s", extractText(res))
+	}
+	beforeState := snapshotStoreState(t, engramDir)
+
+	for _, args := range refused {
+		res := callEngram(t, sess, args)
+		if !res.IsError || !strings.Contains(extractText(res), "read-only mode") {
+			t.Fatalf("%v must be refused on an initialized store, got err=%v text=%s", args["action"], res.IsError, extractText(res))
+		}
+	}
+	assertStoreUnchanged(t, engramDir, beforeState)
+}
+
+// 13. [read-only probe 4] A symlinked <commonDir>/engram or engram.db is refused by both
+// store.OpenReadOnly and an mcp --read-only session, and the outside target stays untouched.
+func TestReadOnlyMCPSymlinkDefense(t *testing.T) {
+	outside := initGitRepoAt(t, filepath.Join(t.TempDir(), "outsideRO"))
+	seed := connectMCP(t, Config{DefaultWorkDir: outside})
+	if res := callEngram(t, seed, map[string]any{
+		"action": "record", "kind": "invariant", "summary": "OUTSIDE_RO_SECRET", "paths": []string{"internal/api/**"},
+	}); res.IsError {
+		t.Fatalf("seed outside repo failed: %s", extractText(res))
+	}
+	outsideEngram := readOnlyStoreDir(outside)
+	outsideDB := filepath.Join(outsideEngram, "engram.db")
+	beforeDB, err := os.ReadFile(outsideDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEntries := storeDirEntries(t, outsideEngram)
+
+	// Case A: <commonDir>/engram points at the outside store directory.
+	dirClone := initGitRepoAt(t, filepath.Join(t.TempDir(), "dirCloneRO"))
+	dirCloneEngram := readOnlyStoreDir(dirClone)
+	if err := os.RemoveAll(dirCloneEngram); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideEngram, dirCloneEngram); err != nil {
+		t.Fatal(err)
+	}
+	dirSess := connectMCP(t, Config{DefaultWorkDir: dirClone, ReadOnly: true})
+	dirRes := callEngram(t, dirSess, map[string]any{"action": "list"})
+	if !dirRes.IsError || !strings.Contains(extractText(dirRes), "symbolic link") {
+		t.Fatalf("mcp --read-only must refuse a symlinked engram directory, got err=%v text=%s",
+			dirRes.IsError, extractText(dirRes))
+	}
+	if strings.Contains(extractText(dirRes), "OUTSIDE_RO_SECRET") {
+		t.Fatalf("symlinked engram directory leaked outside records: %s", extractText(dirRes))
+	}
+	if _, err := store.OpenReadOnly(filepath.Join(dirCloneEngram, "engram.db")); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("store.OpenReadOnly must refuse a symlinked engram directory, got err=%v", err)
+	}
+
+	// Case B: engram.db itself points at the outside database file.
+	dbClone := initGitRepoAt(t, filepath.Join(t.TempDir(), "dbCloneRO"))
+	dbCloneEngram := readOnlyStoreDir(dbClone)
+	if err := os.MkdirAll(dbCloneEngram, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDB, filepath.Join(dbCloneEngram, "engram.db")); err != nil {
+		t.Fatal(err)
+	}
+	dbSess := connectMCP(t, Config{DefaultWorkDir: dbClone, ReadOnly: true})
+	dbRes := callEngram(t, dbSess, map[string]any{"action": "list"})
+	if !dbRes.IsError || !strings.Contains(extractText(dbRes), "symbolic link") {
+		t.Fatalf("mcp --read-only must refuse a symlinked engram.db, got err=%v text=%s",
+			dbRes.IsError, extractText(dbRes))
+	}
+	if strings.Contains(extractText(dbRes), "OUTSIDE_RO_SECRET") {
+		t.Fatalf("symlinked engram.db leaked outside records: %s", extractText(dbRes))
+	}
+	if _, err := store.OpenReadOnly(filepath.Join(dbCloneEngram, "engram.db")); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("store.OpenReadOnly must refuse a symlinked engram.db, got err=%v", err)
+	}
+
+	afterDB, err := os.ReadFile(outsideDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterDB) != string(beforeDB) {
+		t.Fatalf("outside store bytes changed through a symlink: %d -> %d bytes", len(beforeDB), len(afterDB))
+	}
+	if got := storeDirEntries(t, outsideEngram); got != beforeEntries {
+		t.Fatalf("outside store entries changed through a symlink: %q -> %q", beforeEntries, got)
+	}
+
+	// DoctorAt(false) on a symlinked store must report unhealthy and never panic.
+	if rep, err := service.DoctorAt(context.Background(), dirClone, "", false); err != nil || rep.Healthy {
+		t.Fatalf("DoctorAt on a symlinked engram dir must report Healthy=false, got rep=%+v err=%v", rep, err)
+	}
+	if rep, err := service.DoctorAt(context.Background(), dbClone, "", false); err != nil || rep.Healthy {
+		t.Fatalf("DoctorAt on a symlinked engram.db must report Healthy=false, got rep=%+v err=%v", rep, err)
+	}
+}
+
+// gitAt runs a git subcommand inside dir with a hermetic identity/config environment.
+func gitAt(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// 14. [read-only probe 5] Records written while the repository was unborn must stay visible after
+// the first commit through an mcp --read-only session (tool calls + resources) with zero writes.
+func TestReadOnlyMCPUnbornFirstCommitVisibility(t *testing.T) {
+	ctx := context.Background()
+	repo := filepath.Join(t.TempDir(), "unbornMCP")
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitAt(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "internal", "api", "handler.go"), []byte("package api\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unborn repository: the record is stored under the FallbackRepoID and no repo_id is written.
+	rwSvc, err := service.Open(ctx, repo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := rwSvc.Record(ctx, service.RecordInput{
+		Kind:      "invariant",
+		Summary:   "UNBORN_MCP_INVARIANT",
+		PathGlobs: []string{"internal/api/handler.go"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rwSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// First commit switches RepoID to the root-commit seed; the store must stay untouched.
+	gitAt(t, repo, "add", "-A")
+	gitAt(t, repo, "commit", "-m", "chore: first commit")
+
+	engramDir := readOnlyStoreDir(repo)
+	dbPath := filepath.Join(engramDir, "engram.db")
+	repoIDPath := filepath.Join(engramDir, "repo_id")
+	if _, err := os.Stat(repoIDPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture precondition: repo_id must not exist yet (err=%v)", err)
+	}
+	beforeDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEntries := storeDirEntries(t, engramDir)
+
+	sess := connectMCP(t, Config{DefaultWorkDir: repo, ReadOnly: true})
+
+	listRes := callEngram(t, sess, map[string]any{"action": "list"})
+	if listRes.IsError || !strings.Contains(extractText(listRes), "UNBORN_MCP_INVARIANT") {
+		t.Fatalf("read-only list must return the pre-commit record, got err=%v text=%s", listRes.IsError, extractText(listRes))
+	}
+	getRes := callEngram(t, sess, map[string]any{"action": "get", "id": rec.Record.ID})
+	if getRes.IsError || !strings.Contains(extractText(getRes), "UNBORN_MCP_INVARIANT") {
+		t.Fatalf("read-only get must return the pre-commit record, got err=%v text=%s", getRes.IsError, extractText(getRes))
+	}
+	recallRes := callEngram(t, sess, map[string]any{"action": "recall", "paths": []string{"internal/api/handler.go"}})
+	if recallRes.IsError || !strings.Contains(extractText(recallRes), "UNBORN_MCP_INVARIANT") {
+		t.Fatalf("read-only recall must return the pre-commit record, got err=%v text=%s", recallRes.IsError, extractText(recallRes))
+	}
+	primeRes := callEngram(t, sess, map[string]any{"action": "prime"})
+	if primeRes.IsError || !strings.Contains(extractText(primeRes), "UNBORN_MCP_INVARIANT") {
+		t.Fatalf("read-only prime must surface the pre-commit record, got err=%v text=%s", primeRes.IsError, extractText(primeRes))
+	}
+
+	// MCP resources use the same read-only handle and must see the pre-commit record too.
+	res, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "engram://prime"})
+	if err != nil || len(res.Contents) == 0 || !strings.Contains(res.Contents[0].Text, "UNBORN_MCP_INVARIANT") {
+		t.Fatalf("engram://prime resource must see the pre-commit record, got res=%+v err=%v", res, err)
+	}
+
+	afterDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterDB) != string(beforeDB) {
+		t.Fatalf("read-only MCP calls mutated the database: %d -> %d bytes", len(beforeDB), len(afterDB))
+	}
+	if got := storeDirEntries(t, engramDir); got != beforeEntries {
+		t.Fatalf("read-only MCP calls changed store entries: %q -> %q", beforeEntries, got)
+	}
+	if _, err := os.Stat(repoIDPath); !os.IsNotExist(err) {
+		t.Fatalf("read-only MCP calls created %s (stat err=%v)", repoIDPath, err)
+	}
+}
+
+// 15. [read-only probe 6] A live writer holding committed frames in -wal must be visible to both
+// service.OpenReadOnly and an mcp --read-only session (no immutable=1 stale snapshot), and the
+// read-only path must create no extra directory entries.
+func TestReadOnlySeesLiveWALFrames(t *testing.T) {
+	ctx := context.Background()
+	repo := initRepo(t)
+
+	// Keep the writable connection open so -wal holds un-checkpointed committed frames.
+	rwSvc, err := service.Open(ctx, repo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rwSvc.Close() }()
+	rec, err := rwSvc.Record(ctx, service.RecordInput{
+		Kind:      "invariant",
+		Summary:   "LIVE_WAL_FRAME_INVARIANT",
+		PathGlobs: []string{"internal/api/handler.go"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	engramDir := readOnlyStoreDir(repo)
+	dbPath := filepath.Join(engramDir, "engram.db")
+	walInfo, err := os.Stat(dbPath + "-wal")
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("fixture precondition: a non-empty -wal is required, err=%v", err)
+	}
+	if _, err := os.Stat(dbPath + "-shm"); err != nil {
+		t.Fatalf("fixture precondition: an active -shm is required, err=%v", err)
+	}
+	entriesBefore := storeDirEntries(t, engramDir)
+
+	roSvc, err := service.OpenReadOnly(ctx, repo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := roSvc.Get(ctx, rec.Record.ID)
+	if err != nil || got.Summary != "LIVE_WAL_FRAME_INVARIANT" {
+		t.Fatalf("OpenReadOnly must read the WAL-committed record, got %+v err=%v", got, err)
+	}
+	if err := roSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := connectMCP(t, Config{DefaultWorkDir: repo, ReadOnly: true})
+	listRes := callEngram(t, sess, map[string]any{"action": "list"})
+	if listRes.IsError || !strings.Contains(extractText(listRes), "LIVE_WAL_FRAME_INVARIANT") {
+		t.Fatalf("mcp --read-only list must read the WAL-committed record, got err=%v text=%s", listRes.IsError, extractText(listRes))
+	}
+	recallRes := callEngram(t, sess, map[string]any{"action": "recall", "paths": []string{"internal/api/handler.go"}})
+	if recallRes.IsError || !strings.Contains(extractText(recallRes), "LIVE_WAL_FRAME_INVARIANT") {
+		t.Fatalf("mcp --read-only recall must read the WAL-committed record, got err=%v text=%s", recallRes.IsError, extractText(recallRes))
+	}
+
+	if got := storeDirEntries(t, engramDir); got != entriesBefore {
+		t.Fatalf("read-only access created extra store entries: %q -> %q", entriesBefore, got)
+	}
+}
+
+// 16. [read-only probe 7] A read-only server must advertise its role: Instructions and the tool
+// Description declare read-only mode, list only allowed actions, and never instruct record calls.
+func TestReadOnlyMCPInstructionsAndToolDescription(t *testing.T) {
+	repo := initRepo(t)
+	sess := connectMCP(t, Config{DefaultWorkDir: repo, ReadOnly: true})
+
+	initRes := sess.InitializeResult()
+	if initRes == nil || initRes.Instructions == "" {
+		t.Fatalf("read-only server must send Instructions, got %+v", initRes)
+	}
+	instructions := initRes.Instructions
+	if !strings.Contains(instructions, "READ-ONLY") {
+		t.Fatalf("read-only Instructions must declare READ-ONLY mode, got:\n%s", instructions)
+	}
+	if strings.Contains(instructions, "record") || strings.Contains(instructions, "supersede") {
+		t.Fatalf("read-only Instructions must not instruct calling record/supersede, got:\n%s", instructions)
+	}
+	for _, allowed := range []string{"prime", "recall", "timeline", "batch_get", "graph", "check_diff", "list", "get", "audit", "consolidate", "doctor"} {
+		if !strings.Contains(instructions, allowed) {
+			t.Fatalf("read-only Instructions must list allowed action %q, got:\n%s", allowed, instructions)
+		}
+	}
+	for _, flag := range []string{"archive_merged_dead_ends", "apply", "fix"} {
+		if !strings.Contains(instructions, flag) {
+			t.Fatalf("read-only Instructions must name rejected write flag %q, got:\n%s", flag, instructions)
+		}
+	}
+
+	toolsRes, err := sess.ListTools(context.Background(), &mcp.ListToolsParams{})
+	if err != nil || len(toolsRes.Tools) != 1 {
+		t.Fatalf("expected exactly 1 tool, got %+v err=%v", toolsRes, err)
+	}
+	desc := toolsRes.Tools[0].Description
+	if !strings.Contains(desc, "READ-ONLY") {
+		t.Fatalf("read-only tool Description must declare READ-ONLY mode, got:\n%s", desc)
+	}
+	if strings.Contains(desc, "record") || strings.Contains(desc, "supersede") || strings.Contains(desc, "sync_push") {
+		t.Fatalf("read-only tool Description must not advertise write actions, got:\n%s", desc)
+	}
+	for _, allowed := range []string{"prime", "recall", "timeline", "batch_get", "graph", "check_diff", "list", "get", "audit", "consolidate", "doctor"} {
+		if !strings.Contains(desc, allowed) {
+			t.Fatalf("read-only tool Description must list allowed action %q, got:\n%s", allowed, desc)
+		}
+	}
+	for _, flag := range []string{"archive_merged_dead_ends", "apply", "fix"} {
+		if !strings.Contains(desc, flag) {
+			t.Fatalf("read-only tool Description must name rejected write flag %q, got:\n%s", flag, desc)
+		}
+	}
+
+	// The Args schema must stay untouched: read-only is a policy gate, not a schema change.
+	schema, ok := toolsRes.Tools[0].InputSchema.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected input schema type %T", toolsRes.Tools[0].InputSchema)
+	}
+	required, _ := schema["required"].([]any)
+	if len(required) == 0 || required[0] != "action" {
+		t.Fatalf("engram tool schema must keep action as a required field, got %+v", schema)
+	}
+
+	promptsRes, err := sess.ListPrompts(context.Background(), &mcp.ListPromptsParams{})
+	if err != nil {
+		t.Fatalf("ListPrompts failed: %v", err)
+	}
+	promptNames := make(map[string]bool, len(promptsRes.Prompts))
+	for _, p := range promptsRes.Prompts {
+		promptNames[p.Name] = true
+	}
+	if !promptNames["review-diff"] || promptNames["capture-learning"] {
+		t.Fatalf("read-only server must expose only review-diff, got prompts %+v", promptsRes.Prompts)
+	}
+
+	emptyActionRes := callEngram(t, sess, map[string]any{"action": "  "})
+	if !emptyActionRes.IsError {
+		t.Fatalf("read-only empty action must error, got: %s", extractText(emptyActionRes))
+	}
+	emptyActionErr := extractText(emptyActionRes)
+	for _, allowed := range []string{"prime", "recall", "timeline", "batch_get", "graph", "check_diff", "list", "get", "audit", "consolidate", "doctor"} {
+		if !strings.Contains(emptyActionErr, allowed) {
+			t.Fatalf("read-only empty action error must list allowed action %q, got: %s", allowed, emptyActionErr)
+		}
+	}
+	for _, forbidden := range []string{"record", "supersede", "sync_push"} {
+		if strings.Contains(emptyActionErr, forbidden) {
+			t.Fatalf("read-only empty action error must not list write action %q, got: %s", forbidden, emptyActionErr)
+		}
 	}
 }

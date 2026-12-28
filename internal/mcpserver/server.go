@@ -34,6 +34,31 @@ Use the single tool 'engram' with action= and progressive disclosure to minimize
 4. Capturing knowledge: call engram(action="record", kind="decision|pitfall|invariant|dead_end", summary=..., detail=..., paths=[...], symbols=[...]). Watch for conflict hints and use supersede/link to maintain a clean bi-temporal graph.
 5. Never store raw credentials or private keys — the secret firewall rejects them.`
 
+// readOnlyServerInstructions is the Instructions payload for Config{ReadOnly: true}. It declares
+// the read-only role up front and never tells the agent to call a write action such as record.
+const readOnlyServerInstructions = `Engram is a Git-native bi-temporal living memory & architectural guard running in READ-ONLY mode: it serves existing memories and never creates or mutates the store.
+Allowed actions only: prime, recall, timeline, batch_get, graph, check_diff, list, get, audit, consolidate, doctor.
+Every write action is refused, and the mutating flags archive_merged_dead_ends, apply, and fix are rejected. To capture new memories, connect a writable Engram server.
+1. Session start: call engram(action="prime") or read resource engram://prime for a compact index briefing.
+2. Targeted retrieval (3-step progressive disclosure):
+   - engram(action="recall", paths=[...], query="...", detail_level="index")
+   - engram(action="timeline", anchor_id="mem_...") for chronological context around a finding
+   - engram(action="batch_get", ids=["mem_..."]) to hydrate full details + graph edges for shortlisted IDs.
+3. Pre-commit / PR review: call engram(action="check_diff", staged=true) to verify active invariants & pitfalls.
+4. Never store raw credentials or private keys — the secret firewall rejects them.`
+
+// toolDescription is the multiplexed tool Description for a writable server; readOnlyToolDescription
+// is the read-only variant that advertises only the allowed actions and the rejected write flags.
+const toolDescription = "Git-native bi-temporal living memory & diff guard (single multiplexed entry). " +
+	"Actions: prime, recall(paths|symbols|query|detail_level=index|summary|full|as_of), timeline(anchor_id), " +
+	"batch_get(ids), record(kind,summary,paths,symbols), link(from_id,relation,to_id), graph(id), " +
+	"check_diff(staged|base_ref), audit, verify(id), consolidate(apply), doctor(fix), list, get, supersede, archive, sync_push, sync_pull."
+
+const readOnlyToolDescription = "Git-native bi-temporal living memory & diff guard (single multiplexed entry) in READ-ONLY mode. " +
+	"Allowed actions: prime, recall(paths|symbols|query|detail_level=index|summary|full|as_of), timeline(anchor_id), " +
+	"batch_get(ids), graph(id), check_diff(staged|base_ref), list, get, audit, consolidate, doctor. " +
+	"Every write action is rejected, as are the write flags archive_merged_dead_ends, apply, and fix; the store is never created or mutated."
+
 // Args defines the unified parameter contract for the single multiplexed 'engram' MCP tool.
 type Args struct {
 	Action               string   `json:"action" jsonschema:"Operation: prime, recall, timeline, batch_get, record, link, graph, check_diff, audit, verify, consolidate, doctor, list, get, supersede, archive, sync_push, sync_pull"`
@@ -93,6 +118,16 @@ type Config struct {
 	// DefaultWorkDir / os.Getwd(). It constrains tool calls only: MCP resources have no
 	// project_path argument and are always bound to the boundary-checked DefaultWorkDir.
 	RequireProjectPath bool
+	// ReadOnly serves the strict read-only role: only read actions and non-mutating flags are
+	// accepted, every store handle is opened with service.OpenReadOnly, and repository
+	// resolution never writes <commonDir>/engram/repo_id. A --read-only server therefore
+	// never chmods, migrates, or backfills vectors, and creates no store directory, database,
+	// or repo_id. Its SQLite sidecar contract matches store.readOnlyQuery: a quiescent store
+	// (no non-empty -wal and no -shm) opens with immutable=1 for strictly zero sidecar or
+	// directory-entry effect, while a non-empty -wal or any -shm takes the plain mode=ro WAL
+	// protocol (a crash-left non-empty -wal without -shm may rebuild -shm, and a non-writable
+	// directory fails closed with an error).
+	ReadOnly bool
 
 	// normalized marks AllowedRoots as already pinned by normalizeConfig at startup.
 	normalized bool
@@ -130,24 +165,27 @@ func (c Config) forbidsGetwd() bool {
 // live MCP resources, and workflow prompts.
 func NewServer(cfg Config) *mcp.Server {
 	cfg = normalizeConfig(cfg)
+	instructions := serverInstructions
+	description := toolDescription
+	if cfg.ReadOnly {
+		instructions = readOnlyServerInstructions
+		description = readOnlyToolDescription
+	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "engram",
 		Version: Version,
 	}, &mcp.ServerOptions{
-		Instructions: serverInstructions,
+		Instructions: instructions,
 	})
 	srv.AddReceivingMiddleware(argUnwrapMiddleware)
 
 	mcp.AddTool(srv, &mcp.Tool{
-		Name: "engram",
-		Description: "Git-native bi-temporal living memory & diff guard (single multiplexed entry). " +
-			"Actions: prime, recall(paths|symbols|query|detail_level=index|summary|full|as_of), timeline(anchor_id), " +
-			"batch_get(ids), record(kind,summary,paths,symbols), link(from_id,relation,to_id), graph(id), " +
-			"check_diff(staged|base_ref), audit, verify(id), consolidate(apply), doctor(fix), list, get, supersede, archive, sync_push, sync_pull.",
+		Name:        "engram",
+		Description: description,
 	}, makeHandler(cfg))
 
 	registerResources(srv, cfg)
-	registerPrompts(srv)
+	registerPrompts(srv, cfg)
 
 	return srv
 }
@@ -176,7 +214,7 @@ func openResourceService(ctx context.Context, cfg Config, uri string) (*service.
 			return nil, mcp.ResourceNotFoundError(uri)
 		}
 	}
-	svc, err := service.Open(ctx, cfg.DefaultWorkDir, cfg.DBOverride)
+	svc, err := openStoreService(ctx, cfg, cfg.DefaultWorkDir, cfg.DBOverride)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
@@ -187,6 +225,25 @@ func openResourceService(ctx context.Context, cfg Config, uri string) (*service.
 		return nil, err
 	}
 	return svc, nil
+}
+
+// openStoreService opens the store for a resolved repository. Under --read-only every handle
+// must come from service.OpenReadOnly: service.Open would create the store directory/database,
+// chmod it, run schema migrations, and backfill vectors.
+func openStoreService(ctx context.Context, cfg Config, workDir, dbOverride string) (*service.Service, error) {
+	if cfg.ReadOnly {
+		return service.OpenReadOnly(ctx, workDir, dbOverride)
+	}
+	return service.Open(ctx, workDir, dbOverride)
+}
+
+// discoverRepo resolves Git topology with the non-mutating discovery path under --read-only, so
+// merely resolving a project_path can never persist <commonDir>/engram/repo_id.
+func discoverRepo(ctx context.Context, cfg Config, dir string) (gitctx.RepoInfo, error) {
+	if cfg.ReadOnly {
+		return gitctx.DiscoverReadOnly(ctx, dir)
+	}
+	return gitctx.Discover(ctx, dir)
 }
 
 func isMissingRepoOrStoreErr(err error) bool {
@@ -291,7 +348,7 @@ func registerResources(srv *mcp.Server, cfg Config) {
 	})
 }
 
-func registerPrompts(srv *mcp.Server) {
+func registerPrompts(srv *mcp.Server, cfg Config) {
 	srv.AddPrompt(&mcp.Prompt{
 		Name:        "review-diff",
 		Description: "Audit the current Git diff against all active Engram invariants, pitfalls, and architectural decisions.",
@@ -317,6 +374,10 @@ func registerPrompts(srv *mcp.Server) {
 			}},
 		}, nil
 	})
+
+	if cfg.ReadOnly {
+		return
+	}
 
 	srv.AddPrompt(&mcp.Prompt{
 		Name:        "capture-learning",
@@ -440,7 +501,7 @@ func checkDefaultRepoBoundary(ctx context.Context, cfg Config, defaultWorkDir st
 	if strings.TrimSpace(defaultWorkDir) == "" {
 		return errors.New("pinned default repository is not a valid git repository")
 	}
-	info, err := gitctx.Discover(ctx, strings.TrimSpace(defaultWorkDir))
+	info, err := discoverRepo(ctx, cfg, strings.TrimSpace(defaultWorkDir))
 	if err == nil && strings.TrimSpace(info.CommonDir) == "" {
 		err = errors.New("git common dir could not be resolved")
 	}
@@ -487,7 +548,7 @@ func resolveTargetRepo(ctx context.Context, cfg Config, projectPath string) (wor
 	}
 
 	targetWorkDir := canonicalDirPath(trimmedPP)
-	targetInfo, targetErr := gitctx.Discover(ctx, targetWorkDir)
+	targetInfo, targetErr := discoverRepo(ctx, cfg, targetWorkDir)
 	if targetErr != nil {
 		return "", "", fmt.Errorf("open engram repo: %w", targetErr)
 	}
@@ -501,7 +562,7 @@ func resolveTargetRepo(ctx context.Context, cfg Config, projectPath string) (wor
 
 	defaultInfo, defaultErr := gitctx.RepoInfo{}, errors.New("no default repository configured")
 	if defaultWorkDir != "" {
-		defaultInfo, defaultErr = gitctx.Discover(ctx, defaultWorkDir)
+		defaultInfo, defaultErr = discoverRepo(ctx, cfg, defaultWorkDir)
 	}
 	if cfg.RestrictToDefaultRepo && (defaultErr != nil || defaultInfo.CommonDir == "") {
 		return "", "", errors.New("pinned default repository is not a valid git repository")
@@ -556,11 +617,59 @@ func parseRelation(raw string) (memory.Relation, error) {
 	return rel, nil
 }
 
+// readOnlyActions is the strict allow-list of MCP actions served under --read-only. Every other
+// action (record, link, verify, supersede, archive, sync_push, sync_pull, unknown) is refused
+// before any repository resolution or store open happens.
+var readOnlyActions = map[string]struct{}{
+	"prime":       {},
+	"recall":      {},
+	"timeline":    {},
+	"batch_get":   {},
+	"graph":       {},
+	"check_diff":  {},
+	"list":        {},
+	"get":         {},
+	"audit":       {},
+	"consolidate": {},
+	"doctor":      {},
+}
+
+// enforceReadOnly rejects every write action and every mutating flag of an allowed action, so a
+// --read-only server can never reach a code path that creates or mutates a store.
+func enforceReadOnly(action string, args Args) error {
+	if _, ok := readOnlyActions[action]; !ok {
+		return fmt.Errorf("action %q is not available in read-only mode (allowed: prime, recall, timeline, batch_get, graph, check_diff, list, get, audit, consolidate, doctor)", action)
+	}
+	switch action {
+	case "audit":
+		if args.ArchiveMergedDeadEnd {
+			return errors.New("action=audit rejects archive_merged_dead_ends=true in read-only mode")
+		}
+	case "consolidate":
+		if args.Apply {
+			return errors.New("action=consolidate rejects apply=true in read-only mode")
+		}
+	case "doctor":
+		if args.Fix {
+			return errors.New("action=doctor rejects fix=true in read-only mode")
+		}
+	}
+	return nil
+}
+
 func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, args Args) (*mcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		if action == "" {
+			if cfg.ReadOnly {
+				return errResult("action is required (prime, recall, timeline, batch_get, graph, check_diff, list, get, audit, consolidate, doctor)"), nil, nil
+			}
 			return errResult("action is required (prime, recall, timeline, batch_get, record, link, graph, check_diff, audit, verify, consolidate, doctor, list, get, supersede, archive, sync_push, sync_pull)"), nil, nil
+		}
+		if cfg.ReadOnly {
+			if err := enforceReadOnly(action, args); err != nil {
+				return errResult(err.Error()), nil, nil
+			}
 		}
 
 		workDir, dbOverride, err := resolveTargetRepo(ctx, cfg, args.ProjectPath)
@@ -581,8 +690,11 @@ func makeHandler(cfg Config) func(context.Context, *mcp.CallToolRequest, Args) (
 			return textResult(string(raw)), nil, nil
 		}
 
-		svc, err := service.Open(ctx, workDir, dbOverride)
+		svc, err := openStoreService(ctx, cfg, workDir, dbOverride)
 		if err != nil {
+			if cfg.ReadOnly && errors.Is(err, os.ErrNotExist) {
+				return errResult(fmt.Sprintf("read-only mode: engram store is not initialized for %s (read-only never creates directories, databases, or WAL sidecars; run a writable command such as `engram init` first): %v", workDir, err)), nil, nil
+			}
 			return errResult(fmt.Sprintf("open engram repo: %v", err)), nil, nil
 		}
 		defer svc.Close()
