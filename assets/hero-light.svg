@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-label="engram: memory anchored to Git, guardrails before merge">
+  <title>engram: memory anchored to Git, guardrails before merge</title>
+  <defs>
+    <radialGradient id="bg" gradientUnits="userSpaceOnUse" cx="760" cy="150" r="820">
+      <stop offset="0" stop-color="#F7F0E0"/>
+      <stop offset="0.45" stop-color="#FBF7EE"/>
+      <stop offset="0.82" stop-color="#FEFCF8"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </radialGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="880" cy="170" r="300">
+      <stop offset="0" stop-color="#D97706" stop-opacity="0.1"/>
+      <stop offset="0.5" stop-color="#7C3AED" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#7C3AED" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="badgeStroke" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="92" y2="92">
+      <stop offset="0" stop-color="#D97706"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="crystal" gradientUnits="userSpaceOnUse" x1="50" y1="20" x2="84" y2="60">
+      <stop offset="0" stop-color="#FCD34D"/>
+      <stop offset="0.5" stop-color="#D97706"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+    <radialGradient id="crystalGlow" gradientUnits="userSpaceOnUse" cx="68" cy="40" r="32">
+      <stop offset="0" stop-color="#F59E0B" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wordmark" gradientUnits="userSpaceOnUse" x1="172" y1="84" x2="404" y2="128">
+      <stop offset="0" stop-color="#2A2118"/>
+      <stop offset="1" stop-color="#7A5518"/>
+    </linearGradient>
+    <linearGradient id="timeline" gradientUnits="userSpaceOnUse" x1="600" y1="328" x2="1140" y2="328">
+      <stop offset="0" stop-color="#C9BCA6" stop-opacity="0"/>
+      <stop offset="0.08" stop-color="#C9BCA6"/>
+      <stop offset="0.92" stop-color="#C9BCA6"/>
+      <stop offset="1" stop-color="#C9BCA6" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="380" fill="url(#bg)"/>
+  <circle cx="880" cy="170" r="300" fill="url(#glow)"/>
+
+  <!-- faint star field behind the memory graph -->
+  <g fill="#B9A98F" opacity="0.42">
+    <circle cx="600" cy="62" r="1.4"/>
+    <circle cx="772" cy="32" r="1.2"/>
+    <circle cx="930" cy="142" r="1.6"/>
+    <circle cx="1128" cy="148" r="1.3"/>
+    <circle cx="862" cy="300" r="1.1"/>
+    <circle cx="1052" cy="300" r="1.2"/>
+    <circle cx="592" cy="300" r="1.3"/>
+    <circle cx="1182" cy="58" r="1.4"/>
+    <circle cx="668" cy="150" r="1.1"/>
+  </g>
+
+  <!-- ============ left column: emblem, wordmark, copy, pills ============ -->
+  <g transform="translate(56,44)">
+    <circle cx="68" cy="40" r="32" fill="url(#crystalGlow)"/>
+    <rect x="0" y="0" width="92" height="92" rx="22" fill="#FFFFFF" stroke="url(#badgeStroke)" stroke-width="1.6"/>
+    <line x1="22" y1="16" x2="22" y2="78" stroke="#D9CCB4" stroke-width="2"/>
+    <circle cx="22" cy="28" r="3.4" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2"/>
+    <circle cx="22" cy="66" r="4.8" fill="#D97706"/>
+    <ellipse cx="31" cy="57" rx="8.2" ry="5.2" transform="rotate(-32 31 57)" fill="none" stroke="#D97706" stroke-width="2"/>
+    <ellipse cx="43" cy="48" rx="8.2" ry="5.2" transform="rotate(-32 43 48)" fill="none" stroke="#7C3AED" stroke-width="2"/>
+    <polygon points="68,22 84,31 84,51 68,60 52,51 52,31" fill="url(#crystal)" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1"/>
+    <polygon points="68,31 77,36 77,46 68,51 59,46 59,36" fill="#FFFFFF" fill-opacity="0.42"/>
+    <circle cx="84" cy="31" r="1.8" fill="#FFFFFF"/>
+    <circle cx="68" cy="22" r="1.8" fill="#FFFFFF"/>
+    <circle cx="52" cy="51" r="1.8" fill="#EDE9FE"/>
+  </g>
+
+  <g font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace">
+    <text x="172" y="74" font-size="11" letter-spacing="3" fill="#A16207">MEMORY ATLAS</text>
+  </g>
+  <text x="172" y="124" font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif" font-size="58" font-weight="700" letter-spacing="2.5" fill="url(#wordmark)">engram</text>
+
+  <g font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif">
+    <text x="56" y="192" font-size="23" font-weight="600" fill="#B45309">Memory anchored to Git.</text>
+    <text x="56" y="222" font-size="23" font-weight="600" fill="#B45309">Guardrails before merge.</text>
+    <text x="56" y="256" font-size="13" fill="#6E6255">Typed decisions, pitfalls, invariants and dead ends in a local</text>
+    <text x="56" y="276" font-size="13" fill="#6E6255">SQLite archive, pinned to commits, files and code symbols.</text>
+  </g>
+
+  <!-- parameter pills -->
+  <g font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="12.5">
+    <rect x="56" y="300" width="86" height="30" rx="15" fill="#FDF1D6" stroke="#E3B978"/>
+    <text x="69" y="319" fill="#92400E">Go 1.25+</text>
+    <rect x="152" y="300" width="86" height="30" rx="15" fill="#F1ECFE" stroke="#CBB8F5"/>
+    <text x="165" y="319" fill="#5B21B6">Zero CGO</text>
+    <rect x="248" y="300" width="116" height="30" rx="15" fill="#FDF1D6" stroke="#E3B978"/>
+    <text x="261" y="319" fill="#92400E">SQLite Local</text>
+    <rect x="374" y="300" width="101" height="30" rx="15" fill="#F1ECFE" stroke="#CBB8F5"/>
+    <text x="387" y="319" fill="#5B21B6">MCP Server</text>
+  </g>
+
+  <!-- ============ right column: memory constellation over a git timeline ============ -->
+
+  <!-- typed edges -->
+  <path d="M724,88 C790,56 930,46 1004,72" fill="none" stroke="#9A8FB0" stroke-width="1.4" stroke-opacity="0.8"/>
+  <path d="M1040,112 C1032,132 1000,152 1012,186" fill="none" stroke="#7C3AED" stroke-width="1.5" stroke-opacity="0.85"/>
+  <polygon points="1005,183 1019,183 1012,195" fill="#7C3AED"/>
+  <path d="M700,176 C668,170 646,156 650,136" fill="none" stroke="#A79FBB" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="650,133 652.8,142.6 644,141" fill="#A79FBB" fill-opacity="0.8"/>
+
+  <!-- anchor lines down to commits -->
+  <g fill="none" stroke-width="1.2" stroke-dasharray="3 5">
+    <line x1="636" y1="132" x2="636" y2="322" stroke="#D97706" stroke-opacity="0.55"/>
+    <line x1="780" y1="254" x2="780" y2="322" stroke="#EA580C" stroke-opacity="0.5"/>
+    <line x1="972" y1="268" x2="972" y2="322" stroke="#9C93B0" stroke-opacity="0.55"/>
+    <line x1="1092" y1="112" x2="1092" y2="322" stroke="#7C3AED" stroke-opacity="0.5"/>
+  </g>
+
+  <!-- git timeline -->
+  <line x1="600" y1="328" x2="1140" y2="328" stroke="url(#timeline)" stroke-width="1.6"/>
+  <g>
+    <circle cx="636" cy="328" r="5.6" fill="#FFFFFF" stroke="#D97706" stroke-width="2"/>
+    <circle cx="636" cy="328" r="2" fill="#D97706"/>
+    <circle cx="780" cy="328" r="5.6" fill="#FFFFFF" stroke="#EA580C" stroke-width="2"/>
+    <circle cx="780" cy="328" r="2" fill="#EA580C"/>
+    <circle cx="972" cy="328" r="5.6" fill="#FFFFFF" stroke="#9C93B0" stroke-width="2"/>
+    <circle cx="972" cy="328" r="2" fill="#9C93B0"/>
+    <circle cx="1092" cy="328" r="10" fill="none" stroke="#7C3AED" stroke-opacity="0.3"/>
+    <circle cx="1092" cy="328" r="5.6" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2"/>
+    <circle cx="1092" cy="328" r="2" fill="#7C3AED"/>
+  </g>
+  <g font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="11" text-anchor="middle">
+    <text x="636" y="352" fill="#6E6255">c7459ee</text>
+    <text x="780" y="352" fill="#6E6255">a81f02d</text>
+    <text x="972" y="352" fill="#6E6255">9c41e7a</text>
+    <text x="1092" y="352" fill="#B45309">HEAD</text>
+  </g>
+
+  <!-- memory node: invariant -->
+  <g transform="translate(548,46)">
+    <rect x="-8" y="-8" width="192" height="94" rx="18" fill="none" stroke="#D97706" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="4 6"/>
+    <rect x="0" y="0" width="176" height="78" rx="12" fill="#FFFFFF" stroke="#E7DBC5"/>
+    <rect x="13" y="13" width="26" height="26" rx="8" fill="#FDF1D6" stroke="#E3B978"/>
+    <g transform="translate(17,17)" fill="none" stroke="#B45309" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 1.5 L15.5 4 V9 C15.5 13 12.5 15.8 9 16.8 C5.5 15.8 2.5 13 2.5 9 V4 Z"/>
+      <path d="M5.8 8.8 L8 11 L12.2 6.6"/>
+    </g>
+    <text x="47" y="30" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" letter-spacing="1.3" fill="#B45309">INVARIANT</text>
+    <text x="14" y="62" font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif" font-size="13" fill="#2A2118">Check archive size</text>
+  </g>
+  <!-- aging badge on the invariant ring -->
+  <g>
+    <rect x="690" y="26" width="52" height="20" rx="10" fill="#FFFFFF" stroke="#E3B978"/>
+    <text x="716" y="40" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" text-anchor="middle" fill="#92400E">aging</text>
+  </g>
+
+  <!-- memory node: decision -->
+  <g transform="translate(1004,34)">
+    <rect x="0" y="0" width="176" height="78" rx="12" fill="#FFFFFF" stroke="#E7DBC5"/>
+    <rect x="13" y="13" width="26" height="26" rx="8" fill="#F1ECFE" stroke="#CBB8F5"/>
+    <g transform="translate(17,17)" fill="none" stroke="#6D28D9" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 1.5 L16.5 9 L9 16.5 L1.5 9 Z"/>
+      <path d="M9 6.4 L11.6 9 L9 11.6 L6.4 9 Z" fill="#6D28D9" fill-opacity="0.45" stroke="none"/>
+    </g>
+    <text x="47" y="30" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" letter-spacing="1.3" fill="#6D28D9">DECISION</text>
+    <text x="14" y="62" font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif" font-size="13" fill="#2A2118">SQLite over service</text>
+  </g>
+
+  <!-- memory node: pitfall -->
+  <g transform="translate(692,176)">
+    <rect x="0" y="0" width="176" height="78" rx="12" fill="#FFFFFF" stroke="#E7DBC5"/>
+    <rect x="13" y="13" width="26" height="26" rx="8" fill="#FEEDE3" stroke="#F2B291"/>
+    <g transform="translate(17,17)" fill="none" stroke="#C2410C" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 2.2 L16.6 15.6 H1.4 Z"/>
+      <path d="M9 6.8 V10.6"/>
+      <path d="M9 12.9 V13.1" stroke-width="2"/>
+    </g>
+    <text x="47" y="30" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" letter-spacing="1.3" fill="#C2410C">PITFALL</text>
+    <text x="14" y="62" font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif" font-size="13" fill="#2A2118">Avoid N+1 loop</text>
+  </g>
+
+  <!-- memory node: dead_end -->
+  <g transform="translate(884,190)">
+    <rect x="0" y="0" width="176" height="78" rx="12" fill="#FFFFFF" stroke="#E7DBC5"/>
+    <rect x="13" y="13" width="26" height="26" rx="8" fill="#F1EDF5" stroke="#CFC5D8"/>
+    <g transform="translate(17,17)" fill="none" stroke="#7C7288" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 1.8 L15.2 5.4 V12.6 L9 16.2 L2.8 12.6 V5.4 Z"/>
+      <path d="M6.4 6.4 L11.6 11.6 M11.6 6.4 L6.4 11.6"/>
+    </g>
+    <text x="47" y="30" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" letter-spacing="1.3" fill="#7C7288">DEAD END</text>
+    <text x="14" y="62" font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif" font-size="13" fill="#2A2118">Tried Redis lock</text>
+  </g>
+
+  <!-- edge labels -->
+  <g>
+    <rect x="823" y="48" width="76" height="20" rx="10" fill="#FFFFFF" stroke="#DED2BC"/>
+    <text x="861" y="62" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" text-anchor="middle" fill="#5B5163">relates_to</text>
+    <rect x="979" y="140" width="78" height="20" rx="10" fill="#FFFFFF" stroke="#DED2BC"/>
+    <text x="1018" y="154" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Liberation Mono', monospace" font-size="10" text-anchor="middle" fill="#5B5163">supersedes</text>
+  </g>
+</svg>

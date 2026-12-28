@@ -1,37 +1,44 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="engram logo" src="assets/logo-dark.svg" width="64" height="64">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="engram：锚定在 Git 上的记忆星图，合入前亮出铁律" src="assets/hero-dark.svg" width="100%">
 </picture>
 
 # engram
 
 **锚定在 Git 提交与代码符号上的本地记忆库和 PR 变更守卫，帮助 AI 编程助手记住关键决策、避免重复犯错。**
 
-[![Go 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&labelColor=18181b&logo=go)](go.mod)
-[![零 CGO](https://img.shields.io/badge/%E4%BA%8C%E8%BF%9B%E5%88%B6-%E5%8D%95%E6%96%87%E4%BB%B6%E9%9D%99%E6%80%81%20(CGO%3D0)-22c55e?style=flat-square&labelColor=18181b)](#安装)
-[![MCP 服务](https://img.shields.io/badge/MCP-Tool%20%2B%20Resources%20%2B%20Prompts-818cf8?style=flat-square&labelColor=18181b)](#mcp-接入)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square&labelColor=18181b)](LICENSE)
-
-[核心功能](#核心功能) · [安装](#安装) · [快速开始](#快速开始) · [常用命令](#常用命令) · [MCP 接入](#mcp-接入) · [配置说明](#配置说明) · [本地开发](#本地开发)
-
 [English](README.md) · **简体中文**
+
+[核心功能](#核心功能) · [安装](#安装) · [快速开始](#快速开始) · [变更守卫](#变更守卫) · [常用命令](#常用命令) · [MCP 接入](#mcp-接入) · [配置说明](#配置说明) · [安全与权限边界](#安全与权限边界) · [本地开发](#本地开发)
 
 </div>
 
-`engram` 将项目中的架构决策、缺陷经验、关键约束和失败尝试保存在仓库本地的 `<git-common-dir>/engram/engram.db`。每条记忆均绑定具体的 Git 提交、文件路径与代码符号；AI 助手开启新会话或切换分支时，只需按需加载最相关的精简摘要，无需反复读取冗长的静态提示词。
+`engram` 把项目里的架构决策、缺陷经验、关键约束和失败尝试保存在仓库本地的 `<git-common-dir>/engram/engram.db`。每条记忆都绑定它诞生的提交、文件路径和代码符号；AI 助手开启新会话时拿到一份精简简报，不必反复读取冗长的静态提示词，分支改动也能在合入前对照仍然生效的规则过一遍。
 
 ## 核心功能
 
-- **多 worktree 共享存储**：同一仓库下的所有 Git worktree 共用一份本地 SQLite 数据库；需要团队同步时，可通过 Git notes（`refs/notes/engram`，不污染代码变更）或仓库内的 `.engram/ledger.jsonl` 文件同步。
-- **自动发现过期记忆与符号漂移**：持续跟踪锚定文件的改动和函数声明变化（支持 Go、TypeScript、JavaScript、Python、Rust 和 Shell）。一旦相关代码被大幅改写，记忆会自动标出 `aging` 或 `stale`。
-- **提交前与 PR 变更检查**：`engram check-diff` 扫描暂存区或分支差异涉及的文件和符号，在代码合入前主动列出所有命中的约束（`invariant`）与风险提醒（`pitfall`）。
-- **分层按需加载，降低 token 消耗**：新会话先通过 `prime` 获取紧凑索引，再按需用 `timeline` 查看相邻记录，最后仅对目标 ID 执行 `show` 展开全文。
-- **支持时间回溯与关系图**：过时决策不会被直接覆盖，而是记录替代关系；可通过 `--as-of` 查询任意历史时间点生效的规则，并通过有向边关联相关记录。
-- **单工具 MCP 服务**：通过单一 `engram(action=...)` 工具提供全部记忆操作，减少模型上下文中的工具定义占用，同时提供原生 MCP Resources（`engram://prime`、`engram://status`、`engram://audit`）和 Prompts（`review-diff`、`capture-learning`）。
-- **内置密钥拦截**：写入、导入、导出和同步均会先经过密钥扫描，自动拦截私钥、各类平台 Token 和包含密码的连接串。
+| 特性 | 作用 |
+| :--- | :--- |
+| **多 worktree 共享存储** | 同一仓库下的所有 worktree 共用一份本地 SQLite 数据库。需要团队协作时，可通过 Git notes（`refs/notes/engram`）或仓库内的 `.engram/ledger.jsonl` 同步。 |
+| **记忆鲜度与符号漂移** | 持续跟踪锚定文件的改动和函数声明变化（Go、TypeScript、JavaScript、Python、Rust、Shell），相关代码被改写后自动把记忆标成 `aging` 或 `stale`。 |
+| **合入前的变更守卫** | `engram check-diff` 读取暂存区改动或分支差异，解析涉及的文件和符号，列出所有生效的 `invariant` 与 `pitfall`。 |
+| **分层按需加载** | 先用 `prime` 拿到紧凑索引，再用 `timeline` 看相邻记录，最后只对目标 ID 执行 `show` 展开全文。 |
+| **时间回溯、有向边与密钥拦截** | 过时决策用取代关系代替覆盖，`--as-of` 可还原任意日期的有效记忆，记录之间用有向边关联。写入、关联、导入、导出和同步的数据都要先过一遍密钥扫描。 |
+| **单工具 MCP 服务** | 全部记忆操作收进单个 `engram(action=...)` 工具，另提供原生 MCP Resources（`engram://prime`、`engram://status`、`engram://audit`）和 Prompts（`review-diff`、`capture-learning`）。 |
+
+## 记忆类型
+
+| 类型 | 记录什么 | 什么时候用 |
+| :--- | :--- | :--- |
+| `invariant` | 代码绝不能违反的规则 | 某次改动可能悄悄突破上限或绕过安全检查 |
+| `pitfall` | 已经踩过一次的坑 | 同一个陷阱可能在重构时再次出现 |
+| `decision` | 选定的方案和它胜出的原因 | 你在几个可行选项之间做过取舍 |
+| `dead_end` | 试过但已经放弃的思路 | 下个月可能有人再提同一个主意 |
+
+<sub>图例：琥珀色盾牌表示 `invariant`，珊瑚色三角表示 `pitfall`，紫罗兰色菱形表示 `decision`，灰紫色六边形表示 `dead_end`。</sub>
 
 ## 安装
 
@@ -76,7 +83,22 @@ engram prime
 engram check-diff --base main --strict-invariants
 ```
 
-启用 `--strict-invariants` 后，只要本次变更触碰有效约束，`engram check-diff` 即会列出对应记录并返回退出码 `3`，便于接入 pre-commit 钩子或 CI：
+## 变更守卫
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/guard-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/guard-light.svg">
+  <img alt="engram check-diff 流程：暂存区或分支差异、涉及的文件与符号、命中生效的约束与风险，通过返回 0，严格模式下拦截返回 3；记忆鲜度分为 fresh、aging、stale" src="assets/guard-dark.svg" width="100%">
+</picture>
+
+`engram check-diff` 读取暂存区改动（`--staged`）或分支差异（`--base main`），解析本次变更涉及的文件和符号，列出所有生效的 `invariant` 与 `pitfall`。加上 `--strict-invariants` 后，只要命中生效的约束就返回退出码 `3`，可以直接接进 pre-commit 钩子或 CI：
+
+```bash
+engram check-diff --staged --strict-invariants     # pre-commit 钩子
+engram check-diff --base main --strict-invariants  # PR 检查
+```
+
+一次严格分支检查的真实输出：
 
 ```text
 ## Engram Diff Guard (branch=main, files=29, symbols=95, governing=2)
@@ -90,6 +112,8 @@ Touched symbols: zipDirectoryExcluding, unzipToDirWithLimits, InstallZip, ...
 
 check-diff: 1 governing invariant(s) matched (strict mode)
 ```
+
+记忆会跟着它指向的代码一起老化。`engram audit` 按 `fresh`、`aging`、`stale` 报告漂移情况，确认代码无误后用 `engram verify <id>` 刷新锚点。整个过程中旧记录不会被覆盖：新的决策取代旧决策，`--as-of` 可以还原任意日期当时生效的记忆。
 
 ## 常用命令
 
