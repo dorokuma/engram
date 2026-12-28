@@ -35,6 +35,10 @@ type Service struct {
 	store     *store.Store
 	embedder  embed.Embedder
 	managedDB bool
+	// readOnly marks a handle opened via OpenReadOnly: every path that could write to the
+	// store or to <commonDir>/engram (vector backfill, repo_id migration, access telemetry)
+	// is skipped instead of attempted.
+	readOnly bool
 }
 
 func resolveDBPath(info gitctx.RepoInfo, dbOverride string) (dbPath string, isManaged bool) {
@@ -104,9 +108,10 @@ func Open(ctx context.Context, workDir, dbOverride string) (*Service, error) {
 }
 
 // OpenReadOnly initializes a read-only Service bound to workDir without mutating file/directory
-// permissions or running schema/repo migrations. Use for diagnostic inspection such as Doctor(ctx, false).
+// permissions, creating directories/databases/WAL sidecars, or running schema/repo migrations.
+// Use for diagnostic inspection such as Doctor(ctx, false) and for the MCP --read-only role.
 func OpenReadOnly(ctx context.Context, workDir, dbOverride string) (*Service, error) {
-	info, err := gitctx.Discover(ctx, workDir)
+	info, err := gitctx.DiscoverReadOnly(ctx, workDir)
 	if err != nil {
 		return nil, err
 	}
@@ -115,12 +120,37 @@ func OpenReadOnly(ctx context.Context, workDir, dbOverride string) (*Service, er
 	if err != nil {
 		return nil, err
 	}
-	return &Service{
+	svc := &Service{
 		repo:      info,
 		store:     st,
 		embedder:  embed.FromEnv(),
 		managedDB: isManaged,
-	}, nil
+		readOnly:  true,
+	}
+	svc.adoptUnbornRepoID(ctx)
+	return svc, nil
+}
+
+// adoptUnbornRepoID keeps pre-commit records visible to a read-only handle after the repository's
+// first commit. Records written while the repository was unborn live under FallbackRepoID (seeded
+// from the Git common dir); the first commit switches RepoID to a root-commit seed, and a writable
+// Open migrates FallbackRepoID -> RepoID. A read-only handle must not migrate rows or persist
+// repo_id, so when the new RepoID holds zero records and FallbackRepoID still holds pre-commit
+// records it binds s.repo.RepoID to FallbackRepoID in memory only.
+func (s *Service) adoptUnbornRepoID(ctx context.Context) {
+	info := s.repo
+	if info.HeadSHA == "" || info.FallbackRepoID == "" || info.RepoID == info.FallbackRepoID {
+		return
+	}
+	migrated, err := s.store.List(ctx, info.RepoID, store.ListFilter{Limit: 1})
+	if err != nil || len(migrated) > 0 {
+		return
+	}
+	unborn, err := s.store.List(ctx, info.FallbackRepoID, store.ListFilter{Limit: 1})
+	if err != nil || len(unborn) == 0 {
+		return
+	}
+	s.repo.RepoID = info.FallbackRepoID
 }
 
 // Close releases the underlying SQLite handle.
@@ -134,6 +164,17 @@ func (s *Service) Close() error {
 // RefreshGit updates live HEAD SHA and branch metadata without reopening SQLite.
 func (s *Service) RefreshGit(ctx context.Context) {
 	if s == nil || s.repo.WorktreeRoot == "" {
+		return
+	}
+	if s.readOnly {
+		// A read-only handle must not migrate records or persist repo_id; it only refreshes the
+		// live HEAD/branch view, keeping the RepoID the store was opened with.
+		info, err := gitctx.DiscoverReadOnly(ctx, s.repo.WorktreeRoot)
+		if err != nil {
+			return
+		}
+		s.repo.HeadSHA = info.HeadSHA
+		s.repo.Branch = info.Branch
 		return
 	}
 	info, err := gitctx.Discover(ctx, s.repo.WorktreeRoot)
@@ -1086,7 +1127,9 @@ type DoctorReport struct {
 // DoctorAt runs operational health diagnostics (and optional repairs when fix=true) for workDir/dbOverride
 // without mutating permissions before inspection, gracefully reporting corrupt or missing SQLite stores.
 func DoctorAt(ctx context.Context, workDir, dbOverride string, fix bool) (DoctorReport, error) {
-	info, err := gitctx.Discover(ctx, workDir)
+	// Non-mutating discovery: a diagnostic run must not persist <commonDir>/engram/repo_id while
+	// inspecting. The fix=true branch persists it explicitly as part of the repair.
+	info, err := gitctx.DiscoverReadOnly(ctx, workDir)
 	if err != nil {
 		return DoctorReport{}, err
 	}
@@ -1665,6 +1708,10 @@ func (s *Service) indexRecordVector(ctx context.Context, r memory.Record) ([]flo
 }
 
 func (s *Service) backfillMissingVectors(ctx context.Context) (int, string, error) {
+	if s.readOnly {
+		// Read-only handles never embed-and-store vectors: PutVector is a write.
+		return 0, s.EmbedderName(), nil
+	}
 	if s.embedder == nil {
 		return 0, "", nil
 	}

@@ -222,7 +222,7 @@ Sync, Hygiene & Agent Integration:
   status       Repository identity, embedder, record counts, and health summary
   hook         Commit trailer extraction & non-invasive agent/git hook generators
   mcp          Start stdio MCP server (single tool + Resources + Prompts); boundary flags:
-               --repo/--db/--restrict-to-default-repo/--allowed-roots/--require-project-path
+               --repo/--db/--restrict-to-default-repo/--allowed-roots/--require-project-path/--read-only
   mcp-config   Print ready-to-paste MCP server configuration JSON (same boundary flags)
   version      Print version
 `, Version)
@@ -1555,7 +1555,12 @@ type mcpConfinement struct {
 
 // parseMCPConfinement validates the boundary flags up front so a misconfigured hub fails
 // closed at startup (exit 2) instead of serving arbitrary host repositories.
-func parseMCPConfinement(ctx context.Context, repo string, restrict bool, allowedRootsRaw string, rootsSet, requirePP bool) (mcpConfinement, error) {
+func parseMCPConfinement(ctx context.Context, repo string, restrict bool, allowedRootsRaw string, rootsSet, requirePP, readOnly bool) (mcpConfinement, error) {
+	// A --read-only server must not persist repo_id while validating its own flags.
+	discover := gitctx.Discover
+	if readOnly {
+		discover = gitctx.DiscoverReadOnly
+	}
 	c := mcpConfinement{repo: strings.TrimSpace(repo), restrictToDefaultRepo: restrict}
 	entries := splitCSV(allowedRootsRaw)
 	if rootsSet && len(entries) == 0 {
@@ -1582,7 +1587,7 @@ func parseMCPConfinement(ctx context.Context, repo string, restrict bool, allowe
 		if c.repo == "" {
 			return mcpConfinement{}, usageErr("--restrict-to-default-repo requires --repo pointing to a valid Git repository")
 		}
-		if _, err := gitctx.Discover(ctx, c.repo); err != nil {
+		if _, err := discover(ctx, c.repo); err != nil {
 			return mcpConfinement{}, usageErr("--restrict-to-default-repo requires --repo pointing to a valid Git repository: %v", err)
 		}
 	}
@@ -1590,7 +1595,7 @@ func parseMCPConfinement(ctx context.Context, repo string, restrict bool, allowe
 		// A pinned default repository must itself satisfy the allow-list: otherwise every tool
 		// call omitting project_path, and all MCP resources, would serve a repository outside
 		// the configured roots.
-		info, err := gitctx.Discover(ctx, c.repo)
+		info, err := discover(ctx, c.repo)
 		if err != nil {
 			return mcpConfinement{}, usageErr("--repo %q must be a valid Git repository when --allowed-roots is set: %v", c.repo, err)
 		}
@@ -1611,10 +1616,11 @@ func cmdMCP(ctx context.Context, repo, db string, args []string, stderr io.Write
 	restrict := fs.Bool("restrict-to-default-repo", false, "Reject any project_path resolving to a different Git repository than --repo")
 	allowedRootsRaw := fs.String("allowed-roots", "", "Comma-separated absolute directories confining project_path worktree and common dir")
 	requirePP := fs.Bool("require-project-path", false, "Require every tool call to pass an explicit absolute project_path (disables os.Getwd() fallback)")
+	readOnly := fs.Bool("read-only", false, "Serve only read actions (prime, recall, timeline, batch_get, graph, check_diff, list, get, audit, consolidate, doctor) without ever creating or mutating the store")
 	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	conf, err := parseMCPConfinement(ctx, repo, *restrict, *allowedRootsRaw, flagWasSet(fs, "allowed-roots"), *requirePP)
+	conf, err := parseMCPConfinement(ctx, repo, *restrict, *allowedRootsRaw, flagWasSet(fs, "allowed-roots"), *requirePP, *readOnly)
 	if err != nil {
 		return err
 	}
@@ -1624,6 +1630,7 @@ func cmdMCP(ctx context.Context, repo, db string, args []string, stderr io.Write
 		RestrictToDefaultRepo: conf.restrictToDefaultRepo,
 		AllowedRoots:          conf.allowedRoots,
 		RequireProjectPath:    conf.requireProjectPath,
+		ReadOnly:              *readOnly,
 	})
 	if err != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ctx.Err())) {
 		// SIGINT/SIGTERM-driven shutdown (main cancels ctx) is a clean exit, not a failure.
@@ -1640,10 +1647,11 @@ func cmdMCPConfig(globalRepo, globalDB string, args []string, stdout, stderr io.
 	restrict := fs.Bool("restrict-to-default-repo", false, "Pin the generated MCP server to --repo (reject cross-repo project_path)")
 	allowedRootsRaw := fs.String("allowed-roots", "", "Comma-separated absolute directories confining project_path")
 	requirePP := fs.Bool("require-project-path", false, "Require an explicit absolute project_path on every tool call")
+	readOnly := fs.Bool("read-only", false, "Generate a read-only MCP server (no store creation, migration, or writes)")
 	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
-	conf, err := parseMCPConfinement(context.Background(), *repo, *restrict, *allowedRootsRaw, flagWasSet(fs, "allowed-roots"), *requirePP)
+	conf, err := parseMCPConfinement(context.Background(), *repo, *restrict, *allowedRootsRaw, flagWasSet(fs, "allowed-roots"), *requirePP, *readOnly)
 	if err != nil {
 		return err
 	}
@@ -1662,6 +1670,9 @@ func cmdMCPConfig(globalRepo, globalDB string, args []string, stdout, stderr io.
 	}
 	if conf.requireProjectPath {
 		mcpArgs = append(mcpArgs, "--require-project-path")
+	}
+	if *readOnly {
+		mcpArgs = append(mcpArgs, "--read-only")
 	}
 	cfg := map[string]any{
 		"mcpServers": map[string]any{

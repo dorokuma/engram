@@ -335,3 +335,113 @@ func TestCompiledBinaryCheckDiffExitContract(t *testing.T) {
 		t.Fatalf("check-diff on a non-git dir must exit 1, got code=%d:\n%s", code, out)
 	}
 }
+
+// 8. [read-only probe 5] Real stdio subprocess: `engram mcp --read-only --allowed-roots <root>
+// --require-project-path` serves reads from an initialized store, refuses every write action,
+// and leaves an uninitialized repository with zero on-disk footprint.
+func TestCompiledBinaryMCPReadOnlyRole(t *testing.T) {
+	ctx := context.Background()
+	binPath := buildEngramTestBinary(t)
+	workspace := t.TempDir()
+	seeded := initCLIRepoAt(t, filepath.Join(workspace, "seeded"))
+	blank := initCLIRepoAt(t, filepath.Join(workspace, "blank"))
+
+	if code, out := runEngramBinary(t, binPath, "--repo", seeded, "record", "--kind", "invariant",
+		"--summary", "READONLY_SUBPROCESS_INVARIANT", "--paths", "core/engine.go"); code != 0 {
+		t.Fatalf("seed record failed (%d): %s", code, out)
+	}
+	blankEngram := filepath.Join(blank, ".git", "engram")
+	if _, err := os.Stat(blankEngram); !os.IsNotExist(err) {
+		t.Fatalf("fixture precondition: %s must not exist (err=%v)", blankEngram, err)
+	}
+
+	transport := &mcp.CommandTransport{
+		Command: exec.CommandContext(ctx, binPath, "mcp", "--read-only", "--allowed-roots", workspace, "--require-project-path"),
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "readonly-e2e-client", Version: "0.1"}, nil)
+	sess, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("stdio MCP connect failed: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	call := func(args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "engram", Arguments: args})
+		if err != nil {
+			t.Fatalf("CallTool(%v) transport error: %v", args["action"], err)
+		}
+		return res
+	}
+	text := func(res *mcp.CallToolResult) string {
+		var b strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		return b.String()
+	}
+
+	// Read actions on an initialized store succeed.
+	recall := call(map[string]any{"action": "recall", "project_path": seeded, "paths": []string{"core/engine.go"}})
+	if recall.IsError || !strings.Contains(text(recall), "READONLY_SUBPROCESS_INVARIANT") {
+		t.Fatalf("read-only recall must return the seeded record, got err=%v text=%s", recall.IsError, text(recall))
+	}
+	for _, args := range []map[string]any{
+		{"action": "prime", "project_path": seeded},
+		{"action": "list", "project_path": seeded},
+		{"action": "audit", "project_path": seeded},
+		{"action": "doctor", "project_path": seeded},
+	} {
+		if res := call(args); res.IsError {
+			t.Fatalf("%v must succeed in read-only mode, got: %s", args["action"], text(res))
+		}
+	}
+
+	// Write actions and mutating flags are refused.
+	for _, args := range []map[string]any{
+		{"action": "record", "project_path": seeded, "kind": "invariant", "summary": "SUBPROCESS_WRITE", "paths": []string{"core/engine.go"}},
+		{"action": "archive", "project_path": seeded, "id": "mem_x"},
+		{"action": "sync_push", "project_path": seeded},
+		{"action": "audit", "project_path": seeded, "archive_merged_dead_ends": true},
+		{"action": "consolidate", "project_path": seeded, "apply": true},
+		{"action": "doctor", "project_path": seeded, "fix": true},
+	} {
+		res := call(args)
+		if !res.IsError || !strings.Contains(text(res), "read-only mode") {
+			t.Fatalf("%v must be refused in read-only mode, got err=%v text=%s", args["action"], res.IsError, text(res))
+		}
+	}
+
+	// An uninitialized repository fails closed and gains no directory, database, or sidecar.
+	if res := call(map[string]any{"action": "list", "project_path": blank}); !res.IsError || !strings.Contains(text(res), "read-only mode") {
+		t.Fatalf("read-only list on an uninitialized repo must fail closed, got err=%v text=%s", res.IsError, text(res))
+	}
+	if _, err := os.Stat(blankEngram); !os.IsNotExist(err) {
+		t.Fatalf("read-only subprocess created %s (err=%v)", blankEngram, err)
+	}
+	if res := call(map[string]any{"action": "record", "project_path": blank, "kind": "invariant", "summary": "BLANK_WRITE", "paths": []string{"core/engine.go"}}); !res.IsError {
+		t.Fatalf("read-only record on an uninitialized repo must fail, got: %s", text(res))
+	}
+	if _, err := os.Stat(blankEngram); !os.IsNotExist(err) {
+		t.Fatalf("refused read-only record created %s (err=%v)", blankEngram, err)
+	}
+
+	// mcp-config emits the same flag so generated hubs stay read-only.
+	code, out, errOut := runMCPConfigJSON(t, "mcp-config", "--read-only", "--allowed-roots", workspace)
+	if code != 0 {
+		t.Fatalf("mcp-config --read-only failed (%d): %s", code, errOut)
+	}
+	if !strings.Contains(out, "--read-only") || !strings.Contains(out, "--require-project-path") {
+		t.Fatalf("mcp-config must emit --read-only with the confinement flags, got: %s", out)
+	}
+}
+
+// runMCPConfigJSON runs the CLI in-process and returns code/stdout/stderr for config assertions.
+func runMCPConfigJSON(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	code := Run(context.Background(), args, strings.NewReader(""), &out, &errBuf)
+	return code, out.String(), errBuf.String()
+}
