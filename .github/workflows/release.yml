@@ -19,10 +19,28 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify VERSION file matches release tag
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          IFS= read -r FILE_VERSION < VERSION || { echo "::error::VERSION file is missing a trailing newline" >&2; exit 1; }
+          if ! [[ "$FILE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::VERSION file '${FILE_VERSION}' is not a valid SemVer X.Y.Z (no leading zeros, no prerelease suffixes)" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$FILE_VERSION" | cmp -s - VERSION; then
+            echo "::error::VERSION must contain exactly one SemVer line ending with a single LF newline (no CR, no extra lines or trailing text)" >&2
+            exit 1
+          fi
+          if [ "$FILE_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::VERSION file (${FILE_VERSION}) does not match release tag v${TAG_VERSION}" >&2
+            exit 1
+          fi
+
       - name: Run verification suite
         run: |
           go install honnef.co/go/tools/cmd/staticcheck@2026.1
           make check
+          bash scripts/release-check.sh --ci
 
       - name: Cross-build zero-CGO static binaries
         env:
@@ -36,7 +54,7 @@ jobs:
             EXT=""
             [ "$OS" = "windows" ] && EXT=".exe"
             OUT="dist/release/engram_${VERSION}_${OS}_${ARCH}${EXT}"
-            GOOS="$OS" GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$OUT" ./cmd/engram
+            GOOS="$OS" GOARCH="$ARCH" go build -trimpath -ldflags="-s -w -X github.com/dorokuma/engram/internal/version.Version=${VERSION}" -o "$OUT" ./cmd/engram
           done
           (cd dist/release && sha256sum * > SHA256SUMS)
 

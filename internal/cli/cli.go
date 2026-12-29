@@ -19,9 +19,8 @@ import (
 	"github.com/dorokuma/engram/internal/memory"
 	"github.com/dorokuma/engram/internal/service"
 	"github.com/dorokuma/engram/internal/store"
+	"github.com/dorokuma/engram/internal/version"
 )
-
-const Version = "0.2.0"
 
 // exitError carries a custom non-zero process exit code (e.g. strict diff guard).
 type exitError struct {
@@ -66,7 +65,7 @@ globalFlags:
 			printUsage(stdout)
 			return 0
 		case a == "-V" || a == "--version" || a == "-version":
-			fmt.Fprintf(stdout, "engram %s\n", Version)
+			fmt.Fprintf(stdout, "engram %s\n", version.Version)
 			return 0
 		}
 		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
@@ -110,7 +109,7 @@ globalFlags:
 		printUsage(stdout)
 		return 0
 	case "version":
-		fmt.Fprintf(stdout, "engram %s\n", Version)
+		fmt.Fprintf(stdout, "engram %s\n", version.Version)
 		return 0
 	case "init":
 		err = cmdInit(ctx, globalRepo, globalDB, subArgs, stdout, stderr)
@@ -225,7 +224,7 @@ Sync, Hygiene & Agent Integration:
                --repo/--db/--restrict-to-default-repo/--allowed-roots/--require-project-path/--read-only
   mcp-config   Print ready-to-paste MCP server configuration JSON (same boundary flags)
   version      Print version
-`, Version)
+`, version.Version)
 }
 
 func printHelp(w io.Writer, hr helpRequest) {

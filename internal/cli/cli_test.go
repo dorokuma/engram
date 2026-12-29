@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/dorokuma/engram/internal/service"
+	"github.com/dorokuma/engram/internal/version"
 )
 
 func setupCLIRepo(t *testing.T) string {
@@ -109,5 +110,23 @@ func TestCLILifecycle(t *testing.T) {
 	}
 	if code, out, errOut = execCLI("", "hook", "snippet"); code != 0 || !strings.Contains(out, "engram hook extract HEAD") {
 		t.Fatalf("hook snippet failed: out=%q err=%q", out, errOut)
+	}
+}
+
+func TestCLIVersionReadsVersionVar(t *testing.T) {
+	prev := version.Version
+	version.Version = "9.9.9-test"
+	defer func() { version.Version = prev }()
+
+	// `version` subcommand must print the injected version.
+	var out, errBuf bytes.Buffer
+	if code := Run(context.Background(), []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 || out.String() != "engram 9.9.9-test\n" {
+		t.Fatalf("engram version: code=%d out=%q err=%q, want %q", code, out.String(), errBuf.String(), "engram 9.9.9-test\n")
+	}
+
+	// `--help` usage output (printUsage) must also render the injected version.
+	out.Reset()
+	if code := Run(context.Background(), []string{"--help"}, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.HasPrefix(out.String(), "engram 9.9.9-test — ") {
+		t.Fatalf("engram --help: code=%d out=%q err=%q, want prefix %q", code, out.String(), errBuf.String(), "engram 9.9.9-test — ")
 	}
 }

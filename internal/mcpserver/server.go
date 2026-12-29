@@ -16,12 +16,10 @@ import (
 	"github.com/dorokuma/engram/internal/memory"
 	"github.com/dorokuma/engram/internal/service"
 	"github.com/dorokuma/engram/internal/store"
+	"github.com/dorokuma/engram/internal/version"
 )
 
-const (
-	Version           = "0.2.0"
-	maxArgUnwrapDepth = 3
-)
+const maxArgUnwrapDepth = 3
 
 const serverInstructions = `Engram is a Git-native bi-temporal living memory & architectural guard for coding agents.
 Use the single tool 'engram' with action= and progressive disclosure to minimize context token usage:
@@ -173,7 +171,7 @@ func NewServer(cfg Config) *mcp.Server {
 	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "engram",
-		Version: Version,
+		Version: version.Version,
 	}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
