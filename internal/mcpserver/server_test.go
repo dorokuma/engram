@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/dorokuma/engram/internal/version"
 )
 
 func initRepo(t *testing.T) string {
@@ -134,6 +136,37 @@ func TestMCPServerEndToEnd(t *testing.T) {
 	})
 	if err != nil || pushRes.IsError || !strings.Contains(extractText(pushRes), "Synced 1") {
 		t.Fatalf("MCP sync_push unexpected: err=%v res=%+v", err, pushRes)
+	}
+}
+
+func TestMCPServerVersionReadsVersionVar(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initRepo(t)
+
+	// Mutate the global version var only around the assertions; initRepo runs
+	// first so the global-state window stays minimal.
+	prev := version.Version
+	version.Version = "9.9.9-test"
+	defer func() { version.Version = prev }()
+
+	srv := NewServer(Config{DefaultWorkDir: repoDir})
+	t1, t2 := mcp.NewInMemoryTransports()
+	srvSession, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer srvSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "version-test-client", Version: "0.1"}, nil)
+	clientSession, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer clientSession.Close()
+
+	ir := clientSession.InitializeResult()
+	if ir == nil || ir.ServerInfo == nil || ir.ServerInfo.Version != "9.9.9-test" {
+		t.Fatalf("ServerInfo.Version = %+v, want 9.9.9-test", ir)
 	}
 }
 

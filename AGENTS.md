@@ -14,5 +14,5 @@ Git 原生的 Coding Agent 跨会话活体记忆与架构决策引擎（CLI / MC
 - Token 预算克制：MCP 仅暴露单工具 `engram(action=...)`，召回严格遵守 `max_tokens` 预算截断并标注实时 Git 漂移状态。
 - 测试隔离：所有单测必须使用 `t.TempDir()` 与临时 Git 仓库，严禁读写宿主机真实记忆库或用户全局配置。
 - 笔记模式：`.agents/notes/` 采用白名单模式（默认 gitignore，脱敏后的结论性设计笔记用 `git add -f` 入库）。
-- 远端与开源门禁：规划为公开开源项目（预留 `dorokuma/engram`），当前处于纯本地代码打磨期：达到稳定实测可用且完成高水准 `README.md` 与项目首页设计前，未经用户明确指令严禁创建或推送 GitHub 远端及发版。
+- 版本与发版契约：版本单一真源为根目录 `VERSION` 与 `internal/version.Version`（默认值同步，`-ldflags -X` 注入，仅支持 `vX.Y.Z`）；发版顺序：更新 `VERSION`、`internal/version/version.go`、`CHANGELOG.md` 并提交 → 干净提交上跑通 `make release-check`（含 `make check`）→ 推送 `vX.Y.Z` tag 触发 CI（复用 `scripts/release-check.sh --ci`）发布 5 平台产物 + `SHA256SUMS`。项目已公开托管于 `dorokuma/engram`。
 - 全局工作树与门禁流程按 `SYSTEM.md` §4 执行。
