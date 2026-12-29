@@ -1,37 +1,42 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="engram logo" src="assets/logo-dark.svg" width="64" height="64">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="engram: memory anchored to Git, guardrails before merge" src="assets/hero-dark.svg" width="100%">
 </picture>
 
-# engram
-
-**Local Git-anchored memory store and PR diff guard that keeps AI coding agents from repeating past mistakes or breaking invariants.**
-
-[![Go 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&labelColor=18181b&logo=go)](go.mod)
-[![Zero CGO](https://img.shields.io/badge/Binary-Single%20Static%20(CGO%3D0)-22c55e?style=flat-square&labelColor=18181b)](#installation)
-[![MCP Server](https://img.shields.io/badge/MCP-Tool%20%2B%20Resources%20%2B%20Prompts-818cf8?style=flat-square&labelColor=18181b)](#mcp-integration)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square&labelColor=18181b)](LICENSE)
-
-[Features](#features) · [Installation](#installation) · [Quick Start](#quick-start) · [Commands](#commands) · [MCP Integration](#mcp-integration) · [Configuration](#configuration) · [Development](#development)
+<p align="center"><strong>Local Git-anchored memory store and PR diff guard that keeps AI coding agents from repeating past mistakes or breaking invariants.</strong></p>
 
 **English** · [简体中文](README.zh-CN.md)
 
+[Features](#features) · [Installation](#installation) · [Quick Start](#quick-start) · [Diff Guard](#engram-diff-guard) · [Commands](#commands) · [MCP](#mcp-integration) · [Configuration](#configuration) · [Security](#security--trust-boundaries) · [Development](#development)
+
 </div>
 
-`engram` stores engineering decisions, pitfalls, invariants, and dead ends in a local SQLite database inside `<git-common-dir>/engram/engram.db`. Every record stays anchored to real Git commits, file paths, and code symbols, so coding agents receive concise, up-to-date briefings across sessions and worktrees without reading a lengthy static prompt file.
+`engram` keeps engineering decisions, pitfalls, invariants, and dead ends in a local SQLite database at `<git-common-dir>/engram/engram.db`. Every record stays anchored to the commit, file paths, and code symbols it came from, so a coding agent opens a session with a short briefing instead of a long static prompt file, and a branch diff can be checked against the rules that still apply.
 
 ## Features
 
-- **Shared across Git worktrees**: All linked worktrees for a repository read and write the same local SQLite database, with optional team sync over Git notes (`refs/notes/engram`) or a tracked `.engram/ledger.jsonl` file.
-- **Automatic staleness and symbol drift checks**: Tracks file churn and declaration changes for Go, TypeScript, JavaScript, Python, Rust, and Shell. When anchored code changes significantly, `engram` marks the memory as `aging` or `stale`.
-- **PR and pre-commit diff guard**: `engram check-diff` inspects staged changes or a branch diff, finds touched files and symbols, and surfaces every matching `invariant` or `pitfall` before code lands.
-- **Progressive context loading**: Start sessions with a compact `prime` index, inspect nearby history with `timeline`, and expand only selected IDs with `show` to keep token usage low.
-- **Time-travel and linked memory graph**: Supersede outdated decisions instead of overwriting them, query what was active at any past date with `--as-of`, and link related records with typed edges.
-- **Single-tool MCP server**: Exposes all memory actions through one MCP tool, `engram(action=...)`, along with native MCP Resources (`engram://prime`, `engram://status`, `engram://audit`) and Prompts (`review-diff`, `capture-learning`).
-- **Built-in secret firewall**: Scans records, edges, imports, exports, and sync payloads to block private keys, provider tokens, and credential strings before persistence.
+| Feature | What it does |
+| :--- | :--- |
+| **One store across worktrees** | Every linked worktree of a repository reads and writes the same local SQLite file. Share records with a team over Git notes (`refs/notes/engram`) or a tracked `.engram/ledger.jsonl`. |
+| **Freshness and symbol drift** | Tracks file churn and declaration changes for Go, TypeScript, JavaScript, Python, Rust, and Shell, then marks a record `aging` or `stale` once its anchored code moves. |
+| **Diff guard before merge** | `engram check-diff` reads staged changes or a branch diff, resolves the touched files and symbols, and surfaces every `invariant` and `pitfall` that governs them. |
+| **Progressive context loading** | Start with a compact `prime` index, browse nearby records with `timeline`, and expand only the IDs you need with `show`. |
+| **Time travel, typed edges, secret firewall** | Supersede outdated decisions instead of overwriting them, replay any date with `--as-of`, and link records with typed edges. Records, edges, imports, exports, and sync payloads pass a credential scan before storage. |
+| **Single-tool MCP server** | All memory actions sit behind one MCP tool, `engram(action=...)`, next to native MCP resources (`engram://prime`, `engram://status`, `engram://audit`) and prompts (`review-diff`, `capture-learning`). |
+
+## Memory Kinds
+
+| Kind | What it records | Reach for it when |
+| :--- | :--- | :--- |
+| `invariant` | A rule the code must never break | A change could quietly violate a limit or a security check |
+| `pitfall` | A failure mode that already cost time | The same trap could come back through a refactor |
+| `decision` | A chosen approach and the reason it won | You picked one option over a plausible alternative |
+| `dead_end` | An approach that was tried and abandoned | Someone may propose the same idea again next month |
+
+<sub>Legend: amber shield for `invariant`, coral triangle for `pitfall`, violet diamond for `decision`, muted hexagon for `dead_end`.</sub>
 
 ## Installation
 
@@ -76,7 +81,22 @@ engram prime
 engram check-diff --base main --strict-invariants
 ```
 
-When `--strict-invariants` matches one or more active invariants, `engram check-diff` prints the governing records and exits with code `3` so pre-commit hooks or CI can flag the change:
+## Engram Diff Guard
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/guard-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/guard-light.svg">
+  <img alt="engram check-diff flow: staged or branch diff, touched paths and symbols, matched invariants and pitfalls, then pass with exit 0 or block strict with exit 3; memory freshness runs fresh, aging, stale" src="assets/guard-dark.svg" width="100%">
+</picture>
+
+`engram check-diff` reads staged changes (`--staged`) or a branch diff (`--base main`), resolves the files and symbols the diff touches, and prints every active `invariant` and `pitfall` that governs them. Add `--strict-invariants` to turn a match into exit code `3`, which lets a pre-commit hook or a CI job stop the change:
+
+```bash
+engram check-diff --staged --strict-invariants     # pre-commit hook
+engram check-diff --base main --strict-invariants  # pull request check
+```
+
+Real output from a strict branch check:
 
 ```text
 ## Engram Diff Guard (branch=main, files=29, symbols=95, governing=2)
@@ -91,12 +111,14 @@ Touched symbols: zipDirectoryExcluding, unzipToDirWithLimits, InstallZip, ...
 check-diff: 1 governing invariant(s) matched (strict mode)
 ```
 
+Memories age with the code they point at. `engram audit` reports what drifted as `fresh`, `aging`, or `stale`, and `engram verify <id>` re-anchors a record once you have checked the code. Nothing is overwritten along the way: a newer decision supersedes the older one, and `--as-of` replays the archive as it stood on any date.
+
 ## Commands
 
 | Command | Purpose |
 | :--- | :--- |
 | `engram init` | Create or inspect the repository memory store |
-| `engram record` | Save a `decision`, `pitfall`, `invariant`, or `dead_end` with path/symbol anchors |
+| `engram record` | Save a `decision`, `pitfall`, `invariant`, or `dead_end` with path and symbol anchors |
 | `engram prime` | Emit a compact, token-budgeted session briefing |
 | `engram search <query>` | Search memories by keywords, paths, symbols, and graph neighbors |
 | `engram recall` | Filter memories by kind, path, symbol, tag, or `--as-of` timestamp |
