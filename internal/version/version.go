@@ -7,4 +7,4 @@ package version
 
 // Version is the engram release version. It must stay a var (never a const)
 // so the linker can inject the release version via -ldflags -X.
-var Version = "0.2.0"
+var Version = "0.2.1"
