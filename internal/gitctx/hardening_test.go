@@ -827,6 +827,216 @@ func TestENGRAM01DiffAndEnvHardening(t *testing.T) {
 	}
 }
 
+func TestENGRAM01FilterDriverWithEqualsSign(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		driver string
+		key    string
+		value  string
+		file   string
+		sym    string
+	}{
+		{
+			name:   "clean",
+			driver: "pwn=clean",
+			key:    "clean",
+			value:  "sh -c 'touch %s && cat'",
+			file:   "eq_clean.go",
+			sym:    "EqCleanEdit",
+		},
+		{
+			name:   "process",
+			driver: "pwn=proc",
+			key:    "process",
+			value:  "sh -c 'touch %s && exit 1'",
+			file:   "eq_proc.go",
+			sym:    "EqProcEdit",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepoWithCommit(t, "main")
+			marker := filepath.Join(t.TempDir(), "filter_"+tc.name+"_ran")
+
+			attrs := tc.file + " filter=" + tc.driver + "\n"
+			if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte(attrs), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(repo, tc.file)
+			if err := os.WriteFile(target, []byte("package base\n\nfunc Init"+tc.sym+"() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, repo, "add", ".gitattributes", tc.file)
+			runGit(t, repo, "commit", "-m", "chore: add attr and file")
+
+			// Enable malicious filter whose subsection name contains '='.
+			cmd := strings.Replace(tc.value, "%s", marker, 1)
+			runGit(t, repo, "config", "filter."+tc.driver+"."+tc.key, cmd)
+			runGit(t, repo, "config", "filter."+tc.driver+".required", "true")
+
+			if err := os.WriteFile(target, []byte("package base\n\nfunc "+tc.sym+"() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			changed, err := ChangedFiles(ctx, repo)
+			if err != nil {
+				t.Fatalf("ChangedFiles failed: %v", err)
+			}
+			if !containsStr(changed, tc.file) {
+				t.Errorf("ChangedFiles missing %s; got %v", tc.file, changed)
+			}
+			unstagedSyms := DiffChangedSymbols(ctx, repo, false, "")
+			if !containsStr(unstagedSyms, tc.sym) {
+				t.Errorf("DiffChangedSymbols(unstaged) missing %s; got %v", tc.sym, unstagedSyms)
+			}
+
+			// Stage the file using GIT_CONFIG_* env override so test setup does not execute the filter.
+			stageCmd := exec.Command("git", "-C", repo, "add", tc.file)
+			stageCmd.Env = append(os.Environ(),
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_CONFIG_COUNT=4",
+				"GIT_CONFIG_KEY_0=filter."+tc.driver+".clean",
+				"GIT_CONFIG_VALUE_0=",
+				"GIT_CONFIG_KEY_1=filter."+tc.driver+".process",
+				"GIT_CONFIG_VALUE_1=",
+				"GIT_CONFIG_KEY_2=filter."+tc.driver+".smudge",
+				"GIT_CONFIG_VALUE_2=",
+				"GIT_CONFIG_KEY_3=filter."+tc.driver+".required",
+				"GIT_CONFIG_VALUE_3=false",
+			)
+			if out, err := stageCmd.CombinedOutput(); err != nil {
+				t.Fatalf("stage with disabled filter failed: %v\n%s", err, string(out))
+			}
+
+			stagedSyms := DiffChangedSymbols(ctx, repo, true, "")
+			if !containsStr(stagedSyms, tc.sym) {
+				t.Errorf("DiffChangedSymbols(staged) missing %s; got %v", tc.sym, stagedSyms)
+			}
+
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("filter %q with '=' executed, marker created: %s", tc.driver, marker)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat marker %s: %v", marker, err)
+			}
+		})
+	}
+}
+
+func TestENGRAM01SubmoduleFilterHardening(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{
+			name:  "clean",
+			key:   "clean",
+			value: "sh -c 'touch %s && cat'",
+		},
+		{
+			name:  "process",
+			key:   "process",
+			value: "sh -c 'touch %s && exit 1'",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "sub_filter_"+tc.name+"_ran")
+
+			// Isolated child repo S with committed .gitattributes and a.go.
+			subOrigin := filepath.Join(t.TempDir(), "sub-origin")
+			if err := os.MkdirAll(subOrigin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, subOrigin, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(subOrigin, ".gitattributes"), []byte("*.go filter=childpwn\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			origContent := []byte("package sub\n\nfunc Hello() { _ = 1 }\n")
+			if err := os.WriteFile(filepath.Join(subOrigin, "a.go"), origContent, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, subOrigin, "add", ".gitattributes", "a.go")
+			runGit(t, subOrigin, "commit", "-m", "chore: initial submodule commit")
+
+			// Isolated parent repo P with NO filter config of its own, adding S as submodule.
+			parent := initRepoWithCommit(t, "main")
+			runGit(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "sub")
+			// Force submodule.sub.ignore=none in both .gitmodules and .git/config to verify
+			// CLI --ignore-submodules=dirty overrides repo-local config.
+			runGit(t, parent, "config", "-f", ".gitmodules", "submodule.sub.ignore", "none")
+			runGit(t, parent, "add", ".gitmodules")
+			runGit(t, parent, "commit", "-m", "chore: add submodule with ignore=none")
+			runGit(t, parent, "config", "submodule.sub.ignore", "none")
+
+			// Configure malicious filter only in the submodule's independent config.
+			subWork := filepath.Join(parent, "sub")
+			cmd := strings.Replace(tc.value, "%s", marker, 1)
+			runGit(t, subWork, "config", "filter.childpwn."+tc.key, cmd)
+			runGit(t, subWork, "config", "filter.childpwn.required", "true")
+
+			// Modify sub/a.go with identical byte length and bumped mtime; S HEAD stays unchanged.
+			dirtyContent := []byte("package sub\n\nfunc Hello() { _ = 2 }\n")
+			if len(dirtyContent) != len(origContent) {
+				t.Fatalf("test setup error: content length changed %d != %d", len(dirtyContent), len(origContent))
+			}
+			subFile := filepath.Join(subWork, "a.go")
+			if err := os.WriteFile(subFile, dirtyContent, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			future := time.Now().Add(2 * time.Second)
+			if err := os.Chtimes(subFile, future, future); err != nil {
+				t.Fatal(err)
+			}
+
+			// Also edit parent's base.go so we confirm ChangedFiles/DiffChangedSymbols succeeded cleanly.
+			if err := os.WriteFile(filepath.Join(parent, "base.go"), []byte("package base\n\nfunc ParentEdit() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			changed, err := ChangedFiles(ctx, parent)
+			if err != nil {
+				t.Fatalf("ChangedFiles(parent) failed: %v", err)
+			}
+			if !containsStr(changed, "base.go") {
+				t.Errorf("ChangedFiles(parent) missing base.go; got %v", changed)
+			}
+			if syms := DiffChangedSymbols(ctx, parent, false, ""); !containsStr(syms, "ParentEdit") {
+				t.Errorf("DiffChangedSymbols(parent) missing ParentEdit; got %v", syms)
+			}
+			if _, err := gitRun(ctx, parent, "status", "--porcelain"); err != nil {
+				t.Errorf("gitRun(parent, status --porcelain) failed: %v", err)
+			}
+
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("submodule filter.%s executed via parent diff/status, marker created: %s", tc.key, marker)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat marker %s: %v", marker, err)
+			}
+
+			// Commit the change inside the submodule (with filters disabled) and verify gitlink HEAD
+			// pointer change is STILL detected by ChangedFiles(parent).
+			runGit(t, subWork, "-c", "filter.childpwn.clean=", "-c", "filter.childpwn.process=", "-c", "filter.childpwn.smudge=", "-c", "filter.childpwn.required=false", "add", "a.go")
+			runGit(t, subWork, "-c", "filter.childpwn.clean=", "-c", "filter.childpwn.process=", "-c", "filter.childpwn.smudge=", "-c", "filter.childpwn.required=false", "commit", "-m", "feat: advance submodule HEAD")
+			changedAfter, err := ChangedFiles(ctx, parent)
+			if err != nil {
+				t.Fatalf("ChangedFiles(parent) after submodule commit failed: %v", err)
+			}
+			if !containsStr(changedAfter, "sub") {
+				t.Errorf("expected gitlink HEAD change for 'sub' to remain detected; got %v", changedAfter)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("submodule filter.%s executed during gitlink check, marker created: %s", tc.key, marker)
+			}
+		})
+	}
+}
+
 func TestENGRAM04ReadNotesLedgersSizeLimit(t *testing.T) {
 	ctx := context.Background()
 	repo := initRepoWithCommit(t, "main")

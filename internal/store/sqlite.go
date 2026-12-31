@@ -426,6 +426,9 @@ func (s *Store) upgradeReadOnlyWAL() error {
 	if !s.roImmutable.Load() {
 		return nil
 	}
+	if err := rejectStoreSymlinkComponents(s.path); err != nil {
+		return err
+	}
 	walDB, err := sql.Open("sqlite", sqliteDSNWithQuery(s.path, readOnlyQueryFor(false)))
 	if err != nil {
 		return fmt.Errorf("reopen sqlite read-only with WAL protocol: %w", err)
@@ -1913,7 +1916,7 @@ func (s *Store) MergeLifecycle(ctx context.Context, repoID string, incoming memo
 			}
 		}
 
-		if status == memory.StatusActive {
+		if status == memory.StatusActive || supersededBy == "" {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE record_edges
 				SET valid_to = ?
@@ -1921,9 +1924,7 @@ func (s *Store) MergeLifecycle(ctx context.Context, repoID string, incoming memo
 				inUpdatedStr, repoID, incoming.ID, string(memory.RelSupersedes)); err != nil {
 				return err
 			}
-		}
-
-		if status == memory.StatusSuperseded && supersededBy != "" && supersededBy != incoming.ID {
+		} else if supersededBy != incoming.ID {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE record_edges
 				SET valid_to = ?

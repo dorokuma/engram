@@ -1015,11 +1015,11 @@ func sanitizedGitEnv() []string {
 	return out
 }
 
-func shouldDisableFilters(args []string) bool {
+func filterSubcommandIndex(args []string) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			return false
+			return -1
 		}
 		if a == "-c" || a == "-C" {
 			i++
@@ -1028,12 +1028,27 @@ func shouldDisableFilters(args []string) bool {
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
-		return a == "diff" || a == "status"
+		if a == "diff" || a == "status" {
+			return i
+		}
+		return -1
+	}
+	return -1
+}
+
+func hasIgnoreSubmodulesFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" || a == "--end-of-options" {
+			break
+		}
+		if a == "--ignore-submodules" || strings.HasPrefix(a, "--ignore-submodules=") {
+			return true
+		}
 	}
 	return false
 }
 
-func disabledFilterArgs(ctx context.Context, dir string) []string {
+func disabledFilterOverrides(ctx context.Context, dir string) (args, env []string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1048,10 +1063,10 @@ func disabledFilterArgs(ctx context.Context, dir string) []string {
 	cmd.Env = sanitizedGitEnv()
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{})
-	var args []string
+	var eqDrivers []string
 	for _, key := range splitNulNonEmpty(out) {
 		if len(key) <= len("filter.") || !strings.EqualFold(key[:len("filter.")], "filter.") {
 			continue
@@ -1062,13 +1077,17 @@ func disabledFilterArgs(ctx context.Context, dir string) []string {
 			continue
 		}
 		driver := rest[:dot]
-		if driver == "" || strings.ContainsAny(driver, "=\x00") {
+		if driver == "" || strings.IndexByte(driver, 0) >= 0 {
 			continue
 		}
 		if _, dup := seen[driver]; dup {
 			continue
 		}
 		seen[driver] = struct{}{}
+		if strings.IndexByte(driver, '=') >= 0 {
+			eqDrivers = append(eqDrivers, driver)
+			continue
+		}
 		args = append(args,
 			"-c", "filter."+driver+".clean=",
 			"-c", "filter."+driver+".process=",
@@ -1076,15 +1095,37 @@ func disabledFilterArgs(ctx context.Context, dir string) []string {
 			"-c", "filter."+driver+".required=false",
 		)
 	}
-	return args
+	if len(eqDrivers) > 0 {
+		// Pass drivers containing '=' via GIT_CONFIG_COUNT/KEY/VALUE so Git does not split
+		// the key on '=' as it does for `-c <key>=<value>`.
+		env = make([]string, 0, 1+len(eqDrivers)*8)
+		idx := 0
+		for _, driver := range eqDrivers {
+			for _, kv := range [][2]string{
+				{"clean", ""},
+				{"process", ""},
+				{"smudge", ""},
+				{"required", "false"},
+			} {
+				env = append(env,
+					fmt.Sprintf("GIT_CONFIG_KEY_%d=filter.%s.%s", idx, driver, kv[0]),
+					fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", idx, kv[1]),
+				)
+				idx++
+			}
+		}
+		env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", idx))
+	}
+	return args, env
 }
 
 func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	var filterArgs []string
-	if shouldDisableFilters(args) {
-		filterArgs = disabledFilterArgs(ctx, dir)
+	subIdx := filterSubcommandIndex(args)
+	var filterArgs, filterEnv []string
+	if subIdx >= 0 {
+		filterArgs, filterEnv = disabledFilterOverrides(ctx, dir)
 	}
-	fullArgs := make([]string, 0, len(args)+len(filterArgs)+12)
+	fullArgs := make([]string, 0, len(args)+len(filterArgs)+17)
 	fullArgs = append(fullArgs,
 		"-C", dir,
 		"-c", "core.quotepath=false",
@@ -1093,10 +1134,26 @@ func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 		"-c", "core.pager=cat",
 		"-c", "diff.external=",
 	)
-	fullArgs = append(fullArgs, filterArgs...)
-	fullArgs = append(fullArgs, args...)
+	if subIdx >= 0 {
+		fullArgs = append(fullArgs,
+			"-c", "diff.ignoreSubmodules=dirty",
+			"-c", "status.submoduleSummary=false",
+		)
+		fullArgs = append(fullArgs, filterArgs...)
+		fullArgs = append(fullArgs, args[:subIdx+1]...)
+		if !hasIgnoreSubmodulesFlag(args[subIdx+1:]) {
+			fullArgs = append(fullArgs, "--ignore-submodules=dirty")
+		}
+		fullArgs = append(fullArgs, args[subIdx+1:]...)
+	} else {
+		fullArgs = append(fullArgs, args...)
+	}
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = sanitizedGitEnv()
+	env := sanitizedGitEnv()
+	if len(filterEnv) > 0 {
+		env = append(env, filterEnv...)
+	}
+	cmd.Env = env
 	return cmd
 }
 

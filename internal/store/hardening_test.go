@@ -1803,3 +1803,235 @@ func TestENGRAM03MergeLifecycleExplicitValidToAndColumnCycles(t *testing.T) {
 		}
 	})
 }
+
+func TestENGRAM02UpgradeReadOnlyWALRejectsSymlink(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("main_db_replaced_with_symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		dbA := filepath.Join(dir, "store-a", "engram.db")
+		dbB := filepath.Join(dir, "store-b", "engram.db")
+
+		wA, err := Open(dbA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recA, err := wA.Insert(ctx, memory.Record{
+			RepoID:    "r1",
+			Kind:      memory.KindDecision,
+			Summary:   "Record in store A",
+			PathGlobs: []string{"a.go"},
+		})
+		if err != nil {
+			_ = wA.Close()
+			t.Fatal(err)
+		}
+		if err := wA.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		wB, err := Open(dbB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recB, err := wB.Insert(ctx, memory.Record{
+			RepoID:    "r1",
+			Kind:      memory.KindDecision,
+			Summary:   "SENTINEL_IN_EXTERNAL_DB_B",
+			PathGlobs: []string{"b.go"},
+		})
+		if err != nil {
+			_ = wB.Close()
+			t.Fatal(err)
+		}
+		if err := wB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		ro, err := OpenReadOnly(dbA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ro.Close() }()
+		if !ro.roImmutable.Load() {
+			t.Fatal("expected quiescent store A to open with immutable=1")
+		}
+		if got, err := ro.Get(ctx, "r1", recA.ID); err != nil || got.Summary != recA.Summary {
+			t.Fatalf("initial read of A failed: got=%+v err=%v", got, err)
+		}
+
+		// Replace store A's main DB with a symlink pointing to external store B.
+		if err := os.Rename(dbA, dbA+".orig"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dbB, dbA); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := ro.Get(ctx, "r1", recB.ID)
+		if err == nil {
+			t.Fatalf("expected symlink error after replacing main DB with symlink to B, but read record: %+v", got)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "symbolic link") {
+			t.Fatalf("expected symbolic link error, got: %v", err)
+		}
+		if !ro.roImmutable.Load() {
+			t.Fatal("failed upgrade must leave roImmutable unchanged")
+		}
+	})
+
+	t.Run("wal_sidecar_replaced_with_symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		dbA := filepath.Join(dir, "store-a", "engram.db")
+		extWAL := filepath.Join(dir, "external.wal")
+
+		wA, err := Open(dbA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recA, err := wA.Insert(ctx, memory.Record{
+			RepoID:    "r1",
+			Kind:      memory.KindDecision,
+			Summary:   "Record in store A",
+			PathGlobs: []string{"a.go"},
+		})
+		if err != nil {
+			_ = wA.Close()
+			t.Fatal(err)
+		}
+		if err := wA.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(extWAL, []byte("non-empty external wal placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ro, err := OpenReadOnly(dbA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ro.Close() }()
+		if !ro.roImmutable.Load() {
+			t.Fatal("expected quiescent store A to open with immutable=1")
+		}
+		if _, err := ro.Get(ctx, "r1", recA.ID); err != nil {
+			t.Fatalf("initial read of A failed: %v", err)
+		}
+
+		if err := os.Symlink(extWAL, dbA+"-wal"); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ro.Get(ctx, "r1", recA.ID); err == nil {
+			t.Fatal("expected symlink error after replacing -wal sidecar with symlink")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "symbolic link") {
+			t.Fatalf("expected symbolic link error for -wal sidecar, got: %v", err)
+		}
+		if !ro.roImmutable.Load() {
+			t.Fatal("failed upgrade must leave roImmutable unchanged")
+		}
+	})
+}
+
+func TestENGRAM03MergeLifecycleArchivedReparentSyncsEdges(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "archived-reparent", "engram.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	recA, err := st.Insert(ctx, memory.Record{
+		RepoID: "r1", Kind: memory.KindDecision, Summary: "A", PathGlobs: []string{"a.go"}, CreatedAt: t0, UpdatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recB, err := st.Insert(ctx, memory.Record{
+		RepoID: "r1", Kind: memory.KindDecision, Summary: "B", PathGlobs: []string{"b.go"}, CreatedAt: t0, UpdatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recC, err := st.Insert(ctx, memory.Record{
+		RepoID: "r1", Kind: memory.KindDecision, Summary: "C", PathGlobs: []string{"c.go"}, CreatedAt: t0, UpdatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+		ID:           recA.ID,
+		Status:       memory.StatusSuperseded,
+		SupersededBy: recB.ID,
+		UpdatedAt:    t0.Add(10 * time.Second),
+	}); err != nil || !ok {
+		t.Fatalf("Merge A(superseded, B) failed: ok=%v err=%v", ok, err)
+	}
+
+	reparentAt := t0.Add(20 * time.Second)
+	if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+		ID:           recA.ID,
+		Status:       memory.StatusArchived,
+		SupersededBy: recC.ID,
+		UpdatedAt:    reparentAt,
+	}); err != nil || !ok {
+		t.Fatalf("Merge A(archived, C) failed: ok=%v err=%v", ok, err)
+	}
+
+	gotA, err := st.Get(ctx, "r1", recA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA.Status != memory.StatusArchived || gotA.SupersededBy != recC.ID {
+		t.Fatalf("expected A archived with SupersededBy=%s, got %+v", recC.ID, gotA)
+	}
+
+	openEdges, err := st.EdgesFor(ctx, "r1", recA.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasOpenCA := false
+	for _, e := range openEdges {
+		if e.Relation == memory.RelSupersedes && e.FromID == recB.ID && e.ToID == recA.ID {
+			t.Fatalf("stale open supersedes edge B->A survived archived reparent to C: %+v", e)
+		}
+		if e.Relation == memory.RelSupersedes && e.FromID == recC.ID && e.ToID == recA.ID {
+			hasOpenCA = true
+		}
+	}
+	if !hasOpenCA {
+		t.Fatalf("expected open supersedes edge C->A after archived reparent, got %+v", openEdges)
+	}
+
+	allEdges, err := st.EdgesFor(ctx, "r1", recA.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasClosedBA := false
+	for _, e := range allEdges {
+		if e.Relation == memory.RelSupersedes && e.FromID == recB.ID && e.ToID == recA.ID && e.ValidTo.Equal(reparentAt) {
+			hasClosedBA = true
+		}
+	}
+	if !hasClosedBA {
+		t.Fatalf("expected historical edge B->A closed at %v, got %+v", reparentAt, allEdges)
+	}
+
+	if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+		ID:           recB.ID,
+		Status:       memory.StatusSuperseded,
+		SupersededBy: recA.ID,
+		UpdatedAt:    t0.Add(30 * time.Second),
+	}); err != nil || !ok {
+		t.Fatalf("expected acyclic Merge B(superseded, A) to succeed after archived reparent, got ok=%v err=%v", ok, err)
+	}
+	gotB, err := st.Get(ctx, "r1", recB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotB.Status != memory.StatusSuperseded || gotB.SupersededBy != recA.ID {
+		t.Fatalf("expected B superseded by A, got %+v", gotB)
+	}
+}
