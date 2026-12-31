@@ -21,7 +21,7 @@ const (
 // DiffFiles returns repository-relative files changed in staged index, against baseRef, or in working tree.
 func DiffFiles(ctx context.Context, worktreeRoot string, staged bool, baseRef string) ([]string, error) {
 	if staged {
-		out, err := gitRunRaw(ctx, worktreeRoot, "diff", "--cached", "--name-only", "-z")
+		out, err := gitRunRaw(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", "-z")
 		if err != nil {
 			return nil, err
 		}
@@ -36,9 +36,9 @@ func DiffFiles(ctx context.Context, worktreeRoot string, staged bool, baseRef st
 		if err != nil {
 			return nil, err
 		}
-		out, err := gitRunRaw(ctx, worktreeRoot, "diff", "--name-only", "-z", "--end-of-options", baseSHA+"..."+headSHA, "--")
+		out, err := gitRunRaw(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--end-of-options", baseSHA+"..."+headSHA, "--")
 		if err != nil {
-			out, err = gitRunRaw(ctx, worktreeRoot, "diff", "--name-only", "-z", "--end-of-options", baseSHA+".."+headSHA, "--")
+			out, err = gitRunRaw(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--end-of-options", baseSHA+".."+headSHA, "--")
 			if err != nil {
 				return nil, err
 			}
@@ -60,7 +60,7 @@ func DiffChangedSymbols(ctx context.Context, worktreeRoot string, staged bool, b
 	var includeUntracked bool
 	switch {
 	case staged:
-		if out, err := gitRun(ctx, worktreeRoot, "diff", "--cached", "-U0", "--"); err == nil && out != "" {
+		if out, err := gitRun(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "--cached", "-U0", "--"); err == nil && out != "" {
 			outputs = append(outputs, out)
 		}
 	case strings.TrimSpace(baseRef) != "":
@@ -72,9 +72,9 @@ func DiffChangedSymbols(ctx context.Context, worktreeRoot string, staged bool, b
 		if err != nil {
 			return nil
 		}
-		out, err := gitRun(ctx, worktreeRoot, "diff", "-U0", "--end-of-options", baseSHA+"..."+headSHA, "--")
+		out, err := gitRun(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "-U0", "--end-of-options", baseSHA+"..."+headSHA, "--")
 		if err != nil {
-			out, err = gitRun(ctx, worktreeRoot, "diff", "-U0", "--end-of-options", baseSHA+".."+headSHA, "--")
+			out, err = gitRun(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "-U0", "--end-of-options", baseSHA+".."+headSHA, "--")
 		}
 		if err == nil && out != "" {
 			outputs = append(outputs, out)
@@ -82,15 +82,15 @@ func DiffChangedSymbols(ctx context.Context, worktreeRoot string, staged bool, b
 	default:
 		includeUntracked = true
 		if headSHA, err := ResolveCommitRef(ctx, worktreeRoot, "HEAD"); err == nil {
-			if out, err := gitRun(ctx, worktreeRoot, "diff", "-U0", "--end-of-options", headSHA, "--"); err == nil && out != "" {
+			if out, err := gitRun(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "-U0", "--end-of-options", headSHA, "--"); err == nil && out != "" {
 				outputs = append(outputs, out)
 			}
 		} else {
 			// Unborn repository fallback: inspect staged and unstaged diffs directly.
-			if out, err := gitRun(ctx, worktreeRoot, "diff", "--cached", "-U0", "--"); err == nil && out != "" {
+			if out, err := gitRun(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "--cached", "-U0", "--"); err == nil && out != "" {
 				outputs = append(outputs, out)
 			}
-			if out, err := gitRun(ctx, worktreeRoot, "diff", "-U0", "--"); err == nil && out != "" {
+			if out, err := gitRun(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "-U0", "--"); err == nil && out != "" {
 				outputs = append(outputs, out)
 			}
 		}

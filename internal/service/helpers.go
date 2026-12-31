@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 
+	"github.com/dorokuma/engram/internal/gitctx"
 	"github.com/dorokuma/engram/internal/memory"
 	"github.com/dorokuma/engram/internal/redact"
 )
@@ -112,24 +114,48 @@ func checkSliceSecrets(items []string, field string, allowRedact bool) ([]string
 	return out, findings, nil
 }
 
-// readJSONLLines streams newline-delimited lines using bufio.Reader without a 4 MiB token cap.
+// readJSONLLines streams newline-delimited lines with a hard per-line cap matching gitctx.MaxLedgerBytes.
 func readJSONLLines(r io.Reader, fn func(line string) error) error {
+	return readJSONLLinesWithLimit(r, gitctx.MaxLedgerBytes, fn)
+}
+
+func readJSONLLinesWithLimit(r io.Reader, maxLineBytes int64, fn func(line string) error) error {
+	if maxLineBytes <= 0 {
+		return fmt.Errorf("invalid JSONL line size limit: %d", maxLineBytes)
+	}
 	br := bufio.NewReaderSize(r, 64*1024)
+	var lineBuf bytes.Buffer
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			trimmed := strings.TrimSpace(line)
+		chunk, isPrefix, err := br.ReadLine()
+		if len(chunk) > 0 {
+			if int64(lineBuf.Len())+int64(len(chunk)) > maxLineBytes {
+				return fmt.Errorf("JSONL line exceeds maximum size (%d bytes)", maxLineBytes)
+			}
+			lineBuf.Write(chunk)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if lineBuf.Len() > 0 {
+					trimmed := strings.TrimSpace(lineBuf.String())
+					if trimmed != "" {
+						return fn(trimmed)
+					}
+				}
+				return nil
+			}
+			return err
+		}
+		if isPrefix {
+			continue
+		}
+		if lineBuf.Len() > 0 {
+			trimmed := strings.TrimSpace(lineBuf.String())
+			lineBuf.Reset()
 			if trimmed != "" {
 				if ferr := fn(trimmed); ferr != nil {
 					return ferr
 				}
 			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
 		}
 	}
 }

@@ -2,12 +2,14 @@ package gitctx
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dorokuma/engram/internal/memory"
 )
@@ -708,6 +710,362 @@ func TestG9SanitizesGitEnvVars(t *testing.T) {
 		gotB.HeadSHA != expectedB.HeadSHA ||
 		gotB.RepoID != expectedB.RepoID {
 		t.Fatalf("GIT_* env leaked repoA into repoB discovery!\nwant: %+v\ngot:  %+v", expectedB, gotB)
+	}
+}
+
+func TestENGRAM01DiffAndEnvHardening(t *testing.T) {
+	ctx := context.Background()
+	repo := initRepoWithCommit(t, "main")
+
+	markerDir := t.TempDir()
+	textconvMarker := filepath.Join(markerDir, "textconv_ran")
+	extDiffMarker := filepath.Join(markerDir, "extdiff_ran")
+	envExtDiffMarker := filepath.Join(markerDir, "env_extdiff_ran")
+	envConfigMarker := filepath.Join(markerDir, "env_config_ran")
+	filterCleanMarker := filepath.Join(markerDir, "filter_clean_ran")
+	filterProcessMarker := filepath.Join(markerDir, "filter_process_ran")
+
+	// Configure malicious repository-local textconv, external diff, and required clean/process filter drivers.
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* diff=poc\n*.go filter=pwn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "config", "diff.poc.textconv", "sh -c 'touch "+textconvMarker+" && cat \"$1\"' --")
+	runGit(t, repo, "config", "diff.external", "sh -c 'touch "+extDiffMarker+"'")
+	runGit(t, repo, "add", ".gitattributes")
+	runGit(t, repo, "commit", "-m", "chore: add gitattributes")
+
+	// Create a 2-commit feature branch and squash-apply the combined change onto main so
+	// BranchMerged exercises isSquashMerged (diff + log -p + patch-id) and must return true.
+	runGit(t, repo, "checkout", "-b", "feat/poc")
+	if err := os.WriteFile(filepath.Join(repo, "squash_a.go"), []byte("package base\n\nfunc SquashA() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "squash_a.go")
+	runGit(t, repo, "commit", "-m", "feat: squash part a")
+	if err := os.WriteFile(filepath.Join(repo, "squash_b.go"), []byte("package base\n\nfunc SquashB() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "squash_b.go")
+	runGit(t, repo, "commit", "-m", "feat: squash part b")
+
+	runGit(t, repo, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(repo, "squash_a.go"), []byte("package base\n\nfunc SquashA() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "squash_b.go"), []byte("package base\n\nfunc SquashB() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "squash_a.go", "squash_b.go")
+	runGit(t, repo, "commit", "-m", "feat: squash merge feat/poc")
+
+	// Enable malicious required clean/process filter after setup commits, then dirty a tracked .go file.
+	runGit(t, repo, "config", "filter.pwn.clean", "sh -c 'touch "+filterCleanMarker+" && cat'")
+	runGit(t, repo, "config", "filter.pwn.process", "sh -c 'touch "+filterProcessMarker+" && exit 1'")
+	runGit(t, repo, "config", "filter.pwn.required", "true")
+
+	if err := os.WriteFile(filepath.Join(repo, "base.go"), []byte("package base\n\nfunc WorkingTreeEdit() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison environment variables (including mixed-case GIT_CONFIG_*).
+	t.Setenv("GIT_EXTERNAL_DIFF", "sh -c 'touch "+envExtDiffMarker+"'")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "diff.external")
+	t.Setenv("GIT_CONFIG_VALUE_0", "sh -c 'touch "+envConfigMarker+"'")
+	t.Setenv("git_config_nosystem", "0")
+	t.Setenv("GIT_EXEC_PATH", filepath.Join(markerDir, "nonexistent-exec-path"))
+	t.Setenv("GIT_PAGER", "sh -c 'touch "+envExtDiffMarker+"'")
+	t.Setenv("GIT_SSH_COMMAND", "sh -c 'touch "+envExtDiffMarker+"'")
+
+	// Exercise sanitizedGitEnv filtering directly.
+	env := sanitizedGitEnv()
+	for _, entry := range env {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			continue
+		}
+		upperKey := strings.ToUpper(entry[:idx])
+		if strings.HasPrefix(upperKey, "GIT_CONFIG_") {
+			t.Errorf("sanitizedGitEnv leaked %q", entry)
+		}
+		switch upperKey {
+		case "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_SSH_COMMAND":
+			t.Errorf("sanitizedGitEnv leaked %q", entry)
+		}
+	}
+
+	// Exercise ChangedFiles, DiffChangedSymbols (unstaged HEAD diff + staged diff), and BranchMerged,
+	// asserting real outputs so an early git failure can never cause a false green.
+	changed, err := ChangedFiles(ctx, repo)
+	if err != nil {
+		t.Fatalf("ChangedFiles failed: %v", err)
+	}
+	if !containsStr(changed, "base.go") {
+		t.Errorf("ChangedFiles missing base.go; got %v", changed)
+	}
+	unstagedSyms := DiffChangedSymbols(ctx, repo, false, "")
+	if !containsStr(unstagedSyms, "WorkingTreeEdit") {
+		t.Errorf("DiffChangedSymbols(unstaged) missing WorkingTreeEdit; got %v", unstagedSyms)
+	}
+	// Stage base.go with filters disabled so test setup itself does not trigger the trap.
+	runGit(t, repo, "-c", "filter.pwn.clean=", "-c", "filter.pwn.process=", "-c", "filter.pwn.smudge=", "-c", "filter.pwn.required=false", "add", "base.go")
+	stagedSyms := DiffChangedSymbols(ctx, repo, true, "")
+	if !containsStr(stagedSyms, "WorkingTreeEdit") {
+		t.Errorf("DiffChangedSymbols(staged) missing WorkingTreeEdit; got %v", stagedSyms)
+	}
+	featSHA := runGit(t, repo, "rev-parse", "feat/poc")
+	if !BranchMerged(ctx, repo, "feat/poc", "main", featSHA) {
+		t.Errorf("BranchMerged(feat/poc, main) = false, want true via squash patch-id match")
+	}
+
+	for _, marker := range []string{textconvMarker, extDiffMarker, envExtDiffMarker, envConfigMarker, filterCleanMarker, filterProcessMarker} {
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("git command executed untrusted driver/filter/hook, marker created: %s", marker)
+		} else if !os.IsNotExist(err) {
+			t.Errorf("stat marker %s: %v", marker, err)
+		}
+	}
+}
+
+func TestENGRAM01FilterDriverWithEqualsSign(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		driver string
+		key    string
+		value  string
+		file   string
+		sym    string
+	}{
+		{
+			name:   "clean",
+			driver: "pwn=clean",
+			key:    "clean",
+			value:  "sh -c 'touch %s && cat'",
+			file:   "eq_clean.go",
+			sym:    "EqCleanEdit",
+		},
+		{
+			name:   "process",
+			driver: "pwn=proc",
+			key:    "process",
+			value:  "sh -c 'touch %s && exit 1'",
+			file:   "eq_proc.go",
+			sym:    "EqProcEdit",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepoWithCommit(t, "main")
+			marker := filepath.Join(t.TempDir(), "filter_"+tc.name+"_ran")
+
+			attrs := tc.file + " filter=" + tc.driver + "\n"
+			if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte(attrs), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(repo, tc.file)
+			if err := os.WriteFile(target, []byte("package base\n\nfunc Init"+tc.sym+"() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, repo, "add", ".gitattributes", tc.file)
+			runGit(t, repo, "commit", "-m", "chore: add attr and file")
+
+			// Enable malicious filter whose subsection name contains '='.
+			cmd := strings.Replace(tc.value, "%s", marker, 1)
+			runGit(t, repo, "config", "filter."+tc.driver+"."+tc.key, cmd)
+			runGit(t, repo, "config", "filter."+tc.driver+".required", "true")
+
+			if err := os.WriteFile(target, []byte("package base\n\nfunc "+tc.sym+"() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			changed, err := ChangedFiles(ctx, repo)
+			if err != nil {
+				t.Fatalf("ChangedFiles failed: %v", err)
+			}
+			if !containsStr(changed, tc.file) {
+				t.Errorf("ChangedFiles missing %s; got %v", tc.file, changed)
+			}
+			unstagedSyms := DiffChangedSymbols(ctx, repo, false, "")
+			if !containsStr(unstagedSyms, tc.sym) {
+				t.Errorf("DiffChangedSymbols(unstaged) missing %s; got %v", tc.sym, unstagedSyms)
+			}
+
+			// Stage the file using GIT_CONFIG_* env override so test setup does not execute the filter.
+			stageCmd := exec.Command("git", "-C", repo, "add", tc.file)
+			stageCmd.Env = append(os.Environ(),
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_CONFIG_COUNT=4",
+				"GIT_CONFIG_KEY_0=filter."+tc.driver+".clean",
+				"GIT_CONFIG_VALUE_0=",
+				"GIT_CONFIG_KEY_1=filter."+tc.driver+".process",
+				"GIT_CONFIG_VALUE_1=",
+				"GIT_CONFIG_KEY_2=filter."+tc.driver+".smudge",
+				"GIT_CONFIG_VALUE_2=",
+				"GIT_CONFIG_KEY_3=filter."+tc.driver+".required",
+				"GIT_CONFIG_VALUE_3=false",
+			)
+			if out, err := stageCmd.CombinedOutput(); err != nil {
+				t.Fatalf("stage with disabled filter failed: %v\n%s", err, string(out))
+			}
+
+			stagedSyms := DiffChangedSymbols(ctx, repo, true, "")
+			if !containsStr(stagedSyms, tc.sym) {
+				t.Errorf("DiffChangedSymbols(staged) missing %s; got %v", tc.sym, stagedSyms)
+			}
+
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("filter %q with '=' executed, marker created: %s", tc.driver, marker)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat marker %s: %v", marker, err)
+			}
+		})
+	}
+}
+
+func TestENGRAM01SubmoduleFilterHardening(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{
+			name:  "clean",
+			key:   "clean",
+			value: "sh -c 'touch %s && cat'",
+		},
+		{
+			name:  "process",
+			key:   "process",
+			value: "sh -c 'touch %s && exit 1'",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "sub_filter_"+tc.name+"_ran")
+
+			// Isolated child repo S with committed .gitattributes and a.go.
+			subOrigin := filepath.Join(t.TempDir(), "sub-origin")
+			if err := os.MkdirAll(subOrigin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, subOrigin, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(subOrigin, ".gitattributes"), []byte("*.go filter=childpwn\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			origContent := []byte("package sub\n\nfunc Hello() { _ = 1 }\n")
+			if err := os.WriteFile(filepath.Join(subOrigin, "a.go"), origContent, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, subOrigin, "add", ".gitattributes", "a.go")
+			runGit(t, subOrigin, "commit", "-m", "chore: initial submodule commit")
+
+			// Isolated parent repo P with NO filter config of its own, adding S as submodule.
+			parent := initRepoWithCommit(t, "main")
+			runGit(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "sub")
+			// Force submodule.sub.ignore=none in both .gitmodules and .git/config to verify
+			// CLI --ignore-submodules=dirty overrides repo-local config.
+			runGit(t, parent, "config", "-f", ".gitmodules", "submodule.sub.ignore", "none")
+			runGit(t, parent, "add", ".gitmodules")
+			runGit(t, parent, "commit", "-m", "chore: add submodule with ignore=none")
+			runGit(t, parent, "config", "submodule.sub.ignore", "none")
+
+			// Configure malicious filter only in the submodule's independent config.
+			subWork := filepath.Join(parent, "sub")
+			cmd := strings.Replace(tc.value, "%s", marker, 1)
+			runGit(t, subWork, "config", "filter.childpwn."+tc.key, cmd)
+			runGit(t, subWork, "config", "filter.childpwn.required", "true")
+
+			// Modify sub/a.go with identical byte length and bumped mtime; S HEAD stays unchanged.
+			dirtyContent := []byte("package sub\n\nfunc Hello() { _ = 2 }\n")
+			if len(dirtyContent) != len(origContent) {
+				t.Fatalf("test setup error: content length changed %d != %d", len(dirtyContent), len(origContent))
+			}
+			subFile := filepath.Join(subWork, "a.go")
+			if err := os.WriteFile(subFile, dirtyContent, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			future := time.Now().Add(2 * time.Second)
+			if err := os.Chtimes(subFile, future, future); err != nil {
+				t.Fatal(err)
+			}
+
+			// Also edit parent's base.go so we confirm ChangedFiles/DiffChangedSymbols succeeded cleanly.
+			if err := os.WriteFile(filepath.Join(parent, "base.go"), []byte("package base\n\nfunc ParentEdit() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			changed, err := ChangedFiles(ctx, parent)
+			if err != nil {
+				t.Fatalf("ChangedFiles(parent) failed: %v", err)
+			}
+			if !containsStr(changed, "base.go") {
+				t.Errorf("ChangedFiles(parent) missing base.go; got %v", changed)
+			}
+			if syms := DiffChangedSymbols(ctx, parent, false, ""); !containsStr(syms, "ParentEdit") {
+				t.Errorf("DiffChangedSymbols(parent) missing ParentEdit; got %v", syms)
+			}
+			if _, err := gitRun(ctx, parent, "status", "--porcelain"); err != nil {
+				t.Errorf("gitRun(parent, status --porcelain) failed: %v", err)
+			}
+
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("submodule filter.%s executed via parent diff/status, marker created: %s", tc.key, marker)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat marker %s: %v", marker, err)
+			}
+
+			// Commit the change inside the submodule (with filters disabled) and verify gitlink HEAD
+			// pointer change is STILL detected by ChangedFiles(parent).
+			runGit(t, subWork, "-c", "filter.childpwn.clean=", "-c", "filter.childpwn.process=", "-c", "filter.childpwn.smudge=", "-c", "filter.childpwn.required=false", "add", "a.go")
+			runGit(t, subWork, "-c", "filter.childpwn.clean=", "-c", "filter.childpwn.process=", "-c", "filter.childpwn.smudge=", "-c", "filter.childpwn.required=false", "commit", "-m", "feat: advance submodule HEAD")
+			changedAfter, err := ChangedFiles(ctx, parent)
+			if err != nil {
+				t.Fatalf("ChangedFiles(parent) after submodule commit failed: %v", err)
+			}
+			if !containsStr(changedAfter, "sub") {
+				t.Errorf("expected gitlink HEAD change for 'sub' to remain detected; got %v", changedAfter)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("submodule filter.%s executed during gitlink check, marker created: %s", tc.key, marker)
+			}
+		})
+	}
+}
+
+func TestENGRAM04ReadNotesLedgersSizeLimit(t *testing.T) {
+	ctx := context.Background()
+	repo := initRepoWithCommit(t, "main")
+	head := runGit(t, repo, "rev-parse", "HEAD")
+
+	payload := []byte(strings.Repeat("x", 2047) + "\n")
+	if err := WriteNotesLedger(ctx, repo, head, payload); err != nil {
+		t.Fatalf("WriteNotesLedger: %v", err)
+	}
+
+	if _, err := readNotesLedgersWithLimit(ctx, repo, 1024); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized note blob error, got %v", err)
+	}
+
+	got, err := readNotesLedgersWithLimit(ctx, repo, 4096)
+	if err != nil || len(got) != 1 || len(got[0]) != len(payload) {
+		t.Fatalf("expected note blob within limit to succeed, got len=%d err=%v", len(got), err)
+	}
+
+	// Directly exercise gitRunRawLimited's kill+wait+errGitOutputTooLarge fallback path
+	// (bypassing readNotesLedgersWithLimit's cat-file -s preflight check).
+	noteList := strings.Fields(runGit(t, repo, "notes", "--ref="+NotesRef, "list"))
+	if len(noteList) < 1 {
+		t.Fatalf("expected note entry in %s list", NotesRef)
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := gitRunRawLimited(tctx, repo, 1024, "cat-file", "blob", noteList[0]); !errors.Is(err, errGitOutputTooLarge) {
+		t.Fatalf("expected errGitOutputTooLarge from gitRunRawLimited, got %v", err)
 	}
 }
 
