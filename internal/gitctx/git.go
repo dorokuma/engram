@@ -339,8 +339,8 @@ func isHexSHA(s string) bool {
 func ChangedFiles(ctx context.Context, worktreeRoot string) ([]string, error) {
 	var raw []string
 	cmds := [][]string{
-		{"diff", "--cached", "--name-only", "-z"},
-		{"diff", "--name-only", "-z"},
+		{"diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", "-z"},
+		{"diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z"},
 		{"ls-files", "--others", "--exclude-standard", "-z"},
 	}
 	for _, args := range cmds {
@@ -434,7 +434,7 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 			}
 		}
 		commits, _ = strconv.Atoi(strings.TrimSpace(countStr))
-		diffArgs := append([]string{"diff", "--numstat", "-z", "--end-of-options", resolvedAnchor, resolvedHead, "--"}, pathspecs...)
+		diffArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--end-of-options", resolvedAnchor, resolvedHead, "--"}, pathspecs...)
 		diffRaw, err = gitRunRaw(ctx, worktreeRoot, diffArgs...)
 		if err != nil {
 			return memory.DriftInfo{
@@ -452,7 +452,7 @@ func ComputeDrift(ctx context.Context, worktreeRoot, anchorSHA, headSHA string, 
 			}
 		}
 		commits, _ = strconv.Atoi(strings.TrimSpace(countStr))
-		diffArgs := append([]string{"diff", "--numstat", "-z", "--end-of-options", revRange, "--"}, pathspecs...)
+		diffArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--end-of-options", revRange, "--"}, pathspecs...)
 		diffRaw, err = gitRunRaw(ctx, worktreeRoot, diffArgs...)
 		if err != nil {
 			return memory.DriftInfo{
@@ -771,7 +771,7 @@ func isSquashMerged(ctx context.Context, worktreeRoot, targetSHA, headSHA string
 	if !isHexSHA(mb) || mb == targetSHA || mb == headSHA {
 		return false
 	}
-	diffRaw, err := gitRunRaw(ctx, worktreeRoot, "diff", "--end-of-options", mb, targetSHA, "--")
+	diffRaw, err := gitRunRaw(ctx, worktreeRoot, "diff", "--no-ext-diff", "--no-textconv", "--end-of-options", mb, targetSHA, "--")
 	if err != nil || len(bytes.TrimSpace(diffRaw)) == 0 {
 		return false
 	}
@@ -779,7 +779,7 @@ func isSquashMerged(ctx context.Context, worktreeRoot, targetSHA, headSHA string
 	if err != nil || targetPatchID == "" || strings.Trim(targetPatchID, "0") == "" {
 		return false
 	}
-	logPatchRaw, err := gitRunRaw(ctx, worktreeRoot, "log", "-p", "--first-parent", "--max-count=100", "--end-of-options", mb+".."+headSHA, "--")
+	logPatchRaw, err := gitRunRaw(ctx, worktreeRoot, "log", "-p", "--no-ext-diff", "--no-textconv", "--first-parent", "--max-count=100", "--end-of-options", mb+".."+headSHA, "--")
 	if err != nil || len(logPatchRaw) == 0 {
 		return false
 	}
@@ -843,7 +843,7 @@ func ReadCommit(ctx context.Context, worktreeRoot, ref string) (CommitInfo, erro
 	if err != nil {
 		return CommitInfo{}, fmt.Errorf("read commit message: %w", err)
 	}
-	filesRaw, _ := gitRunRaw(ctx, worktreeRoot, "show", "--first-parent", "-m", "--name-only", "-z", "--format=", "--end-of-options", sha, "--")
+	filesRaw, _ := gitRunRaw(ctx, worktreeRoot, "show", "--no-ext-diff", "--no-textconv", "--first-parent", "-m", "--name-only", "-z", "--format=", "--end-of-options", sha, "--")
 	branch, _ := gitRun(ctx, worktreeRoot, "symbolic-ref", "--short", "HEAD")
 	return CommitInfo{
 		SHA:     sha,
@@ -894,8 +894,15 @@ func WriteNotesLedger(ctx context.Context, worktreeRoot, targetCommit string, pa
 	return nil
 }
 
-// ReadNotesLedgers reads all note payloads stored under refs/notes/engram.
+// ReadNotesLedgers reads all note payloads stored under refs/notes/engram, enforcing MaxLedgerBytes per note blob.
 func ReadNotesLedgers(ctx context.Context, worktreeRoot string) ([][]byte, error) {
+	return readNotesLedgersWithLimit(ctx, worktreeRoot, MaxLedgerBytes)
+}
+
+func readNotesLedgersWithLimit(ctx context.Context, worktreeRoot string, maxBytes int64) ([][]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("invalid notes ledger size limit: %d", maxBytes)
+	}
 	out, err := gitRun(ctx, worktreeRoot, "notes", "--ref="+NotesRef, "list")
 	if err != nil {
 		// No notes ref yet is not an error.
@@ -911,8 +918,22 @@ func ReadNotesLedgers(ctx context.Context, worktreeRoot string) ([][]byte, error
 		if !isHexSHA(blobSHA) {
 			continue
 		}
-		data, err := gitRunRaw(ctx, worktreeRoot, "cat-file", "blob", blobSHA)
+		sizeStr, err := gitRun(ctx, worktreeRoot, "cat-file", "-s", blobSHA)
 		if err != nil {
+			continue
+		}
+		size, err := strconv.ParseInt(strings.TrimSpace(sizeStr), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid git note blob size %q for %s: %w", sizeStr, blobSHA, err)
+		}
+		if size > maxBytes {
+			return nil, fmt.Errorf("git note blob %s exceeds maximum size (%d > %d bytes)", blobSHA, size, maxBytes)
+		}
+		data, err := gitRunRawLimited(ctx, worktreeRoot, maxBytes, "cat-file", "blob", blobSHA)
+		if err != nil {
+			if errors.Is(err, errGitOutputTooLarge) {
+				return nil, fmt.Errorf("git note blob %s exceeds maximum size (%d bytes)", blobSHA, maxBytes)
+			}
 			continue
 		}
 		payloads = append(payloads, data)
@@ -970,6 +991,10 @@ var blockedGitEnvVars = map[string]struct{}{
 	"GIT_COMMON_DIR":                   {},
 	"GIT_OBJECT_DIRECTORY":             {},
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+	"GIT_EXEC_PATH":                    {},
+	"GIT_EXTERNAL_DIFF":                {},
+	"GIT_PAGER":                        {},
+	"GIT_SSH_COMMAND":                  {},
 }
 
 func sanitizedGitEnv() []string {
@@ -977,7 +1002,11 @@ func sanitizedGitEnv() []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		if idx := strings.IndexByte(entry, '='); idx > 0 {
-			if _, blocked := blockedGitEnvVars[entry[:idx]]; blocked {
+			key := strings.ToUpper(entry[:idx])
+			if strings.HasPrefix(key, "GIT_CONFIG_") {
+				continue
+			}
+			if _, blocked := blockedGitEnvVars[key]; blocked {
 				continue
 			}
 		}
@@ -987,12 +1016,50 @@ func sanitizedGitEnv() []string {
 }
 
 func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, len(args)+4)
-	fullArgs = append(fullArgs, "-C", dir, "-c", "core.quotepath=false")
+	fullArgs := make([]string, 0, len(args)+12)
+	fullArgs = append(fullArgs,
+		"-C", dir,
+		"-c", "core.quotepath=false",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.pager=cat",
+		"-c", "diff.external=",
+	)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = sanitizedGitEnv()
 	return cmd
+}
+
+var errGitOutputTooLarge = errors.New("git command output exceeded size limit")
+
+func gitRunRawLimited(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
+	cmd := gitCmd(ctx, dir, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("git %s: stdout pipe: %w", strings.Join(args, " "), err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("git %s: %w (%d bytes)", strings.Join(args, " "), errGitOutputTooLarge, maxBytes)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), readErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return data, nil
 }
 
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {

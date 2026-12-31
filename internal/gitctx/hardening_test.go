@@ -711,6 +711,108 @@ func TestG9SanitizesGitEnvVars(t *testing.T) {
 	}
 }
 
+func TestENGRAM01DiffAndEnvHardening(t *testing.T) {
+	ctx := context.Background()
+	repo := initRepoWithCommit(t, "main")
+
+	markerDir := t.TempDir()
+	textconvMarker := filepath.Join(markerDir, "textconv_ran")
+	extDiffMarker := filepath.Join(markerDir, "extdiff_ran")
+	envExtDiffMarker := filepath.Join(markerDir, "env_extdiff_ran")
+	envConfigMarker := filepath.Join(markerDir, "env_config_ran")
+
+	// Configure malicious repository-local textconv and external diff drivers.
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* diff=poc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "config", "diff.poc.textconv", "sh -c 'touch "+textconvMarker+" && cat \"$1\"' --")
+	runGit(t, repo, "config", "diff.external", "sh -c 'touch "+extDiffMarker+"'")
+	runGit(t, repo, "add", ".gitattributes")
+	runGit(t, repo, "commit", "-m", "chore: add gitattributes")
+
+	// Create a feature branch commit to exercise BranchMerged (squash patch-id path: diff + log -p).
+	runGit(t, repo, "checkout", "-b", "feat/poc")
+	if err := os.WriteFile(filepath.Join(repo, "base.go"), []byte("package base\n\nfunc ChangedOnBranch() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "base.go")
+	runGit(t, repo, "commit", "-m", "feat: branch change")
+
+	// Return to main and make both a different commit (to trigger isSquashMerged) and working-tree edits.
+	runGit(t, repo, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(repo, "main_only.go"), []byte("package base\n\nfunc MainOnly() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "main_only.go")
+	runGit(t, repo, "commit", "-m", "chore: main commit")
+
+	if err := os.WriteFile(filepath.Join(repo, "base.go"), []byte("package base\n\nfunc WorkingTreeEdit() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison environment variables (including mixed-case GIT_CONFIG_*).
+	t.Setenv("GIT_EXTERNAL_DIFF", "sh -c 'touch "+envExtDiffMarker+"'")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "diff.external")
+	t.Setenv("GIT_CONFIG_VALUE_0", "sh -c 'touch "+envConfigMarker+"'")
+	t.Setenv("git_config_nosystem", "0")
+	t.Setenv("GIT_EXEC_PATH", filepath.Join(markerDir, "nonexistent-exec-path"))
+	t.Setenv("GIT_PAGER", "sh -c 'touch "+envExtDiffMarker+"'")
+	t.Setenv("GIT_SSH_COMMAND", "sh -c 'touch "+envExtDiffMarker+"'")
+
+	// Exercise sanitizedGitEnv filtering directly.
+	env := sanitizedGitEnv()
+	for _, entry := range env {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			continue
+		}
+		upperKey := strings.ToUpper(entry[:idx])
+		if strings.HasPrefix(upperKey, "GIT_CONFIG_") {
+			t.Errorf("sanitizedGitEnv leaked %q", entry)
+		}
+		switch upperKey {
+		case "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_SSH_COMMAND":
+			t.Errorf("sanitizedGitEnv leaked %q", entry)
+		}
+	}
+
+	// Exercise DiffChangedSymbols (unstaged HEAD diff + staged diff) and BranchMerged.
+	_ = DiffChangedSymbols(ctx, repo, false, "")
+	runGit(t, repo, "add", "base.go")
+	_ = DiffChangedSymbols(ctx, repo, true, "")
+	featSHA := runGit(t, repo, "rev-parse", "feat/poc")
+	_ = BranchMerged(ctx, repo, "feat/poc", "main", featSHA)
+
+	for _, marker := range []string{textconvMarker, extDiffMarker, envExtDiffMarker, envConfigMarker} {
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("git command executed untrusted driver/hook, marker created: %s", marker)
+		} else if !os.IsNotExist(err) {
+			t.Errorf("stat marker %s: %v", marker, err)
+		}
+	}
+}
+
+func TestENGRAM04ReadNotesLedgersSizeLimit(t *testing.T) {
+	ctx := context.Background()
+	repo := initRepoWithCommit(t, "main")
+	head := runGit(t, repo, "rev-parse", "HEAD")
+
+	payload := []byte(strings.Repeat("x", 2047) + "\n")
+	if err := WriteNotesLedger(ctx, repo, head, payload); err != nil {
+		t.Fatalf("WriteNotesLedger: %v", err)
+	}
+
+	if _, err := readNotesLedgersWithLimit(ctx, repo, 1024); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized note blob error, got %v", err)
+	}
+
+	got, err := readNotesLedgersWithLimit(ctx, repo, 4096)
+	if err != nil || len(got) != 1 || len(got[0]) != len(payload) {
+		t.Fatalf("expected note blob within limit to succeed, got len=%d err=%v", len(got), err)
+	}
+}
+
 func containsStr(list []string, target string) bool {
 	for _, s := range list {
 		if s == target {

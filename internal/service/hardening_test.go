@@ -1419,3 +1419,40 @@ func TestReadOnlyUnbornFirstCommitVisibility(t *testing.T) {
 		t.Fatalf("read-only reads rebased RepoID from %q to %q", unbornRepoID, got)
 	}
 }
+
+func TestENGRAM04ReadJSONLLinesLimit(t *testing.T) {
+	// Oversized single line exceeding gitctx.MaxLedgerBytes must be rejected without invoking callback.
+	oversized := bytes.Repeat([]byte("a"), gitctx.MaxLedgerBytes+1)
+	called := false
+	err := readJSONLLines(bytes.NewReader(oversized), func(string) error {
+		called = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized JSONL line error, got err=%v called=%v", err, called)
+	}
+	if called {
+		t.Fatal("callback must not be invoked for oversized JSONL line")
+	}
+
+	// Multi-chunk line (> 64 KiB bufio buffer) within injectable limit must succeed intact.
+	multiChunk := strings.Repeat("b", 70*1024)
+	var lines []string
+	if err := readJSONLLinesWithLimit(strings.NewReader(multiChunk+"\n"), 128*1024, func(line string) error {
+		lines = append(lines, line)
+		return nil
+	}); err != nil {
+		t.Fatalf("expected multi-chunk line within limit to succeed, got %v", err)
+	}
+	if len(lines) != 1 || len(lines[0]) != len(multiChunk) {
+		t.Fatalf("unexpected multi-chunk result: count=%d", len(lines))
+	}
+
+	// Multi-chunk line exceeding injectable limit must error before invoking callback.
+	if err := readJSONLLinesWithLimit(strings.NewReader(strings.Repeat("c", 129*1024)), 128*1024, func(string) error {
+		t.Fatal("callback must not be invoked when multi-chunk line exceeds limit")
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected multi-chunk limit error, got %v", err)
+	}
+}
