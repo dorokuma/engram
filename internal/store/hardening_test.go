@@ -1513,3 +1513,293 @@ func TestENGRAM03MergeLifecycleRejectsCycle(t *testing.T) {
 		t.Fatalf("rejected cycle merge mutated B: %+v", gotB)
 	}
 }
+
+// TestENGRAM02OpenReadOnlySeesClosedWriterUpdate verifies the 4-step oracle probe:
+// writer inserts r1 and closes -> OpenReadOnly reads r1 -> writer inserts r2 and closes
+// (removing -wal/-shm) -> the SAME long-lived read-only handle must observe r2.
+func TestENGRAM02OpenReadOnlySeesClosedWriterUpdate(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "ro-closed-writer", "engram.db")
+
+	w1, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := w1.Insert(ctx, memory.Record{
+		RepoID:    "r1",
+		Kind:      memory.KindDecision,
+		Summary:   "First record before close",
+		PathGlobs: []string{"a.go"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly failed: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	if _, err := ro.Get(ctx, "r1", r1.ID); err != nil {
+		t.Fatalf("expected ro.Get(r1) to succeed: %v", err)
+	}
+
+	// Second writer inserts r2 and closes cleanly, checkpointing and deleting -wal/-shm.
+	w2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := w2.Insert(ctx, memory.Record{
+		RepoID:    "r1",
+		Kind:      memory.KindDecision,
+		Summary:   "Second record after writer close",
+		PathGlobs: []string{"b.go"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(dbPath + suffix); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after writer Close(), stat err=%v", suffix, err)
+		}
+	}
+
+	gotR2, err := ro.Get(ctx, "r1", r2.ID)
+	if err != nil || gotR2.ID != r2.ID {
+		t.Fatalf("same OpenReadOnly handle failed to see r2 after closed writer: got=%+v err=%v", gotR2, err)
+	}
+}
+
+// TestENGRAM02SharedReadOnlyConcurrentUpgradeAndClose exercises multiple goroutines sharing
+// one OpenReadOnly *Store while a writer activates WAL and another goroutine closes the Store.
+func TestENGRAM02SharedReadOnlyConcurrentUpgradeAndClose(t *testing.T) {
+	ctx := context.Background()
+	for round := 0; round < 10; round++ {
+		dbPath := filepath.Join(t.TempDir(), fmt.Sprintf("ro-race-%d", round), "engram.db")
+		w, err := Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1, err := w.Insert(ctx, memory.Record{
+			RepoID:    "r1",
+			Kind:      memory.KindDecision,
+			Summary:   "Seed record",
+			PathGlobs: []string{"a.go"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		ro, err := OpenReadOnly(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ro.Get(ctx, "r1", r1.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		w2, err := Open(dbPath)
+		if err != nil {
+			_ = ro.Close()
+			t.Fatal(err)
+		}
+		// Activate WAL so readers race into upgradeReadOnlyWAL().
+		if _, err := w2.Insert(ctx, memory.Record{
+			RepoID:    "r1",
+			Kind:      memory.KindDecision,
+			Summary:   "Trigger WAL upgrade",
+			PathGlobs: []string{"b.go"},
+		}); err != nil {
+			_ = w2.Close()
+			_ = ro.Close()
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 5; i++ {
+					_, _ = ro.List(ctx, "r1", ListFilter{Status: memory.StatusActive})
+					_, _ = ro.Get(ctx, "r1", r1.ID)
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := ro.Close(); err != nil {
+				t.Errorf("concurrent Close failed: %v", err)
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		// After Close(), roDB must be nil and further upgrade/Get/Close must stay closed & idempotent.
+		if roDB := ro.roDB.Load(); roDB != nil {
+			t.Fatalf("round %d: expected roDB=nil after Close, got %v", round, roDB)
+		}
+		if _, err := ro.Get(ctx, "r1", r1.ID); !errors.Is(err, sql.ErrConnDone) {
+			t.Fatalf("round %d: expected ErrConnDone from Get after Close, got %v", round, err)
+		}
+		if err := ro.upgradeReadOnlyWAL(); !errors.Is(err, sql.ErrConnDone) {
+			t.Fatalf("round %d: expected ErrConnDone from upgradeReadOnlyWAL after Close, got %v", round, err)
+		}
+		if err := ro.Close(); err != nil {
+			t.Fatalf("round %d: second Close failed: %v", round, err)
+		}
+		if err := w2.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestENGRAM03MergeLifecycleExplicitValidToAndColumnCycles covers oracle triggers A and B:
+// A: reactivating A with a non-zero ValidTo must still clear SupersededBy and close edge B->A.
+// B: active+non-zero ValidTo and archived MergeLifecycle must reject cyclic SupersededBy values.
+func TestENGRAM03MergeLifecycleExplicitValidToAndColumnCycles(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("trigger_a_reactivate_with_nonzero_valid_to", func(t *testing.T) {
+		st, err := Open(filepath.Join(t.TempDir(), "trigger-a", "engram.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		recA, err := st.Insert(ctx, memory.Record{
+			RepoID: "r1", Kind: memory.KindDecision, Summary: "Node A", PathGlobs: []string{"a.go"}, CreatedAt: t0, UpdatedAt: t0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recB, err := st.Insert(ctx, memory.Record{
+			RepoID: "r1", Kind: memory.KindDecision, Summary: "Node B", PathGlobs: []string{"b.go"}, CreatedAt: t0, UpdatedAt: t0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Supersede(ctx, "r1", recA.ID, recB.ID); err != nil {
+			t.Fatal(err)
+		}
+		supA, err := st.Get(ctx, "r1", recA.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		updAt := supA.UpdatedAt.Add(10 * time.Second)
+		vt := updAt.Add(24 * time.Hour)
+		ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+			ID:        recA.ID,
+			Status:    memory.StatusActive,
+			ValidTo:   vt,
+			UpdatedAt: updAt,
+		})
+		if err != nil || !ok {
+			t.Fatalf("MergeLifecycle reactivate with non-zero ValidTo failed: ok=%v err=%v", ok, err)
+		}
+		gotA, err := st.Get(ctx, "r1", recA.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotA.Status != memory.StatusActive || gotA.SupersededBy != "" {
+			t.Fatalf("expected active A with cleared SupersededBy, got %+v", gotA)
+		}
+		edges, err := st.EdgesFor(ctx, "r1", recA.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundClosed := false
+		for _, e := range edges {
+			if e.Relation == memory.RelSupersedes && e.FromID == recB.ID && e.ToID == recA.ID {
+				if e.ValidTo.IsZero() {
+					t.Fatalf("expected edge B->A closed (valid_to != ''), got %+v", e)
+				}
+				foundClosed = true
+			}
+		}
+		if !foundClosed {
+			t.Fatalf("expected historical edge B->A to exist and be closed, got %+v", edges)
+		}
+	})
+
+	t.Run("trigger_b_reject_column_cycles_on_active_and_archived", func(t *testing.T) {
+		st, err := Open(filepath.Join(t.TempDir(), "trigger-b", "engram.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		recA, err := st.Insert(ctx, memory.Record{
+			RepoID: "r1", Kind: memory.KindDecision, Summary: "A", PathGlobs: []string{"a.go"}, CreatedAt: t0, UpdatedAt: t0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recB, err := st.Insert(ctx, memory.Record{
+			RepoID: "r1", Kind: memory.KindDecision, Summary: "B", PathGlobs: []string{"b.go"}, CreatedAt: t0, UpdatedAt: t0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recC, err := st.Insert(ctx, memory.Record{
+			RepoID: "r1", Kind: memory.KindDecision, Summary: "C", PathGlobs: []string{"c.go"}, CreatedAt: t0, UpdatedAt: t0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+			ID: recB.ID, Status: memory.StatusSuperseded, SupersededBy: recA.ID, UpdatedAt: t0.Add(10 * time.Second),
+		}); err != nil || !ok {
+			t.Fatalf("B superseded by A failed: ok=%v err=%v", ok, err)
+		}
+		if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+			ID: recC.ID, Status: memory.StatusSuperseded, SupersededBy: recB.ID, UpdatedAt: t0.Add(20 * time.Second),
+		}); err != nil || !ok {
+			t.Fatalf("C superseded by B failed: ok=%v err=%v", ok, err)
+		}
+
+		updAt := t0.Add(30 * time.Second)
+		if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+			ID:           recA.ID,
+			Status:       memory.StatusActive,
+			ValidTo:      updAt.Add(24 * time.Hour),
+			SupersededBy: recC.ID,
+			UpdatedAt:    updAt,
+		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycle") {
+			t.Fatalf("expected active+ValidTo cyclic SupersededBy C rejected, got ok=%v err=%v", ok, err)
+		}
+		if ok, err := st.MergeLifecycle(ctx, "r1", memory.Record{
+			ID:           recA.ID,
+			Status:       memory.StatusArchived,
+			SupersededBy: recB.ID,
+			UpdatedAt:    updAt,
+		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycle") {
+			t.Fatalf("expected archived cyclic SupersededBy B rejected, got ok=%v err=%v", ok, err)
+		}
+
+		gotA, err := st.Get(ctx, "r1", recA.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotA.Status != memory.StatusActive || gotA.SupersededBy != "" || !gotA.ValidTo.IsZero() {
+			t.Fatalf("rejected column-cycle merges mutated A: %+v", gotA)
+		}
+	})
+}

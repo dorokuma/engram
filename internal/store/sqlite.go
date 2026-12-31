@@ -35,6 +35,15 @@ const (
 
 var ErrNotFound = errors.New("memory record not found")
 
+type roFileStamp struct {
+	info            os.FileInfo
+	size            int64
+	modTime         time.Time
+	hasHeader       bool
+	changeCounter   [4]byte
+	versionValidFor [4]byte
+}
+
 // Store persists Git-anchored bi-temporal memory records, graph edges, and dense vectors
 // in a pure-Go SQLite WAL database.
 type Store struct {
@@ -43,9 +52,10 @@ type Store struct {
 	managedDir  bool
 	readOnly    bool
 	roMu        sync.Mutex
+	roClosed    bool
 	roImmutable atomic.Bool
 	roDB        atomic.Pointer[sql.DB]
-	retiredRO   *sql.DB
+	roStamp     roFileStamp
 }
 
 // OpenOptions configures permission and directory management behavior for OpenWithOptions.
@@ -211,6 +221,17 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("stat sqlite db: %w", err)
 	}
 	useImmutable := !hasActiveOrPendingWAL(dbPath)
+	var stamp roFileStamp
+	if useImmutable {
+		var stampErr error
+		stamp, stampErr = captureROFileStamp(dbPath)
+		if stampErr != nil {
+			return nil, fmt.Errorf("stat sqlite db: %w", stampErr)
+		}
+		if hasActiveOrPendingWAL(dbPath) {
+			useImmutable = false
+		}
+	}
 	db, err := sql.Open("sqlite", sqliteDSNWithQuery(dbPath, readOnlyQueryFor(useImmutable)))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite read-only: %w", err)
@@ -222,24 +243,25 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 		path:       dbPath,
 		managedDir: isManagedEngramDir(filepath.Dir(dbPath)),
 		readOnly:   true,
+		roStamp:    stamp,
 	}
 	s.roDB.Store(db)
 	s.roImmutable.Store(useImmutable)
 
 	ver, hasVer, err := s.readSchemaVersion(context.Background())
-	// Close the immutable=1 TOCTOU window: if a writer activated WAL between the pre-open stat
-	// and the first query, or if the immutable snapshot hit a corrupt/IO error, discard it and
-	// reopen under the standard mode=ro WAL protocol.
-	if useImmutable && (hasActiveOrPendingWAL(dbPath) || isReadOnlyCorruptOrIOErr(err)) {
+	// Close the immutable=1 TOCTOU window: if a writer activated WAL or modified the main DB
+	// between the pre-open stat and the first query, or if the immutable snapshot hit a corrupt/IO
+	// error, discard it and reopen under the standard mode=ro WAL protocol.
+	if useImmutable && s.roImmutable.Load() && (hasActiveOrPendingWAL(dbPath) || isReadOnlyCorruptOrIOErr(err) || roFileChanged(dbPath, s.roStamp)) {
 		if retryErr := s.upgradeReadOnlyWAL(); retryErr != nil {
 			_ = s.Close()
 			return nil, retryErr
 		}
 		ver, hasVer, err = s.readSchemaVersion(context.Background())
-		if err != nil && isReadOnlyWALAccessErr(err) && hasActiveOrPendingWAL(dbPath) {
-			_ = s.Close()
-			return nil, fmt.Errorf("read-only WAL access failed (active WAL/SHM present): %w", err)
-		}
+	}
+	if err != nil && !s.roImmutable.Load() && isReadOnlyWALAccessErr(err) && hasActiveOrPendingWAL(dbPath) {
+		_ = s.Close()
+		return nil, fmt.Errorf("read-only WAL access failed (active WAL/SHM present): %w", err)
 	}
 	if err == nil && hasVer && ver > currentSchemaVersion {
 		_ = s.Close()
@@ -343,9 +365,64 @@ func isReadOnlyWALAccessErr(err error) bool {
 		strings.Contains(msg, "unable to open database file")
 }
 
+func captureROFileStamp(dbPath string) (roFileStamp, error) {
+	fi, err := os.Lstat(dbPath)
+	if err != nil {
+		return roFileStamp{}, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return roFileStamp{}, errors.New("engram database file must not be a symbolic link")
+	}
+	stamp := roFileStamp{
+		info:    fi,
+		size:    fi.Size(),
+		modTime: fi.ModTime(),
+	}
+	// Read SQLite's 100-byte header (file change counter at 24..27 and version-valid-for at 92..95)
+	// so even same-size writes committed within one filesystem mtime tick are detected without writes.
+	if fi.Size() >= 100 && fi.Mode().IsRegular() {
+		f, err := os.Open(dbPath)
+		if err != nil {
+			return roFileStamp{}, err
+		}
+		var hdr [100]byte
+		n, readErr := f.Read(hdr[:])
+		_ = f.Close()
+		if readErr == nil && n == len(hdr) {
+			stamp.hasHeader = true
+			copy(stamp.changeCounter[:], hdr[24:28])
+			copy(stamp.versionValidFor[:], hdr[92:96])
+		}
+	}
+	return stamp, nil
+}
+
+func roFileChanged(dbPath string, prev roFileStamp) bool {
+	if prev.info == nil {
+		return true
+	}
+	cur, err := captureROFileStamp(dbPath)
+	if err != nil {
+		return true
+	}
+	if cur.size != prev.size || !cur.modTime.Equal(prev.modTime) || !os.SameFile(prev.info, cur.info) {
+		return true
+	}
+	if prev.hasHeader != cur.hasHeader {
+		return true
+	}
+	if prev.hasHeader && (prev.changeCounter != cur.changeCounter || prev.versionValidFor != cur.versionValidFor) {
+		return true
+	}
+	return false
+}
+
 func (s *Store) upgradeReadOnlyWAL() error {
 	s.roMu.Lock()
 	defer s.roMu.Unlock()
+	if s.roClosed {
+		return sql.ErrConnDone
+	}
 	if !s.roImmutable.Load() {
 		return nil
 	}
@@ -354,29 +431,54 @@ func (s *Store) upgradeReadOnlyWAL() error {
 		return fmt.Errorf("reopen sqlite read-only with WAL protocol: %w", err)
 	}
 	walDB.SetMaxOpenConns(1)
-	s.retiredRO = s.db
 	s.roDB.Store(walDB)
 	s.roImmutable.Store(false)
 	return nil
 }
 
-func (s *Store) roConn() (*sql.DB, error) {
-	if !s.roImmutable.Load() {
-		if db := s.roDB.Load(); db != nil {
-			return db, nil
+func (s *Store) roConn() (*sql.DB, bool, error) {
+	if s.roImmutable.Load() {
+		if !hasActiveOrPendingWAL(s.path) && !roFileChanged(s.path, s.roStamp) {
+			if db := s.roDB.Load(); db != nil {
+				return db, true, nil
+			}
+			return nil, false, sql.ErrConnDone
 		}
-		return s.db, nil
-	}
-	if !hasActiveOrPendingWAL(s.path) {
-		return s.db, nil
-	}
-	if err := s.upgradeReadOnlyWAL(); err != nil {
-		return nil, err
+		if err := s.upgradeReadOnlyWAL(); err != nil {
+			return nil, false, err
+		}
 	}
 	if db := s.roDB.Load(); db != nil {
-		return db, nil
+		return db, false, nil
 	}
-	return s.db, nil
+	if s.readOnly {
+		return nil, false, sql.ErrConnDone
+	}
+	return s.db, false, nil
+}
+
+func (s *Store) execRead(ctx context.Context, fn func(db *sql.DB) error) error {
+	upgraded := false
+	return execWithBusyRetry(ctx, func() error {
+		db, usedImmutable, err := s.roConn()
+		if err != nil {
+			return err
+		}
+		err = fn(db)
+		if err != nil && usedImmutable && !upgraded && !errors.Is(err, sql.ErrConnDone) &&
+			(isReadOnlyCorruptOrIOErr(err) || hasActiveOrPendingWAL(s.path) || (errors.Is(err, ErrNotFound) && roFileChanged(s.path, s.roStamp))) {
+			upgraded = true
+			if upErr := s.upgradeReadOnlyWAL(); upErr != nil {
+				return upErr
+			}
+			walDB, _, connErr := s.roConn()
+			if connErr != nil {
+				return connErr
+			}
+			err = fn(walDB)
+		}
+		return err
+	})
 }
 
 // rejectSymlinkComponent rejects a path whose final component is a symbolic link, so a swapped
@@ -473,25 +575,24 @@ func (s *Store) Path() string {
 	return s.path
 }
 
-// Close closes the underlying SQLite connection (including any retired immutable read-only handle).
+// Close closes the underlying SQLite connection (including any upgraded read-only WAL handle).
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.roMu.Lock()
-	roDB := s.roDB.Load()
-	retired := s.retiredRO
-	s.retiredRO = nil
+	if s.roClosed {
+		s.roMu.Unlock()
+		return nil
+	}
+	s.roClosed = true
+	s.roImmutable.Store(false)
+	roDB := s.roDB.Swap(nil)
 	s.roMu.Unlock()
 
 	var firstErr error
 	if roDB != nil && roDB != s.db {
 		if err := roDB.Close(); err != nil {
-			firstErr = err
-		}
-	}
-	if retired != nil && retired != s.db && retired != roDB {
-		if err := retired.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -506,13 +607,9 @@ func (s *Store) Close() error {
 func (s *Store) readSchemaVersion(ctx context.Context) (int, bool, error) {
 	var raw string
 	var exists bool
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		exists = false
 		raw = ""
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		e := db.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key = 'schema_version'`).Scan(&raw)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil
@@ -1196,11 +1293,7 @@ func getRecordTx(ctx context.Context, tx *sql.Tx, repoID, id string) (memory.Rec
 // Get retrieves a single record scoped strictly to repoID.
 func (s *Store) Get(ctx context.Context, repoID, id string) (memory.Record, error) {
 	var rec memory.Record
-	err := execWithBusyRetry(ctx, func() error {
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		row := db.QueryRowContext(ctx, `SELECT `+selectRecordCols+` FROM records WHERE repo_id = ? AND id = ?`, repoID, id)
 		var e error
 		rec, e = scanRecord(row)
@@ -1268,12 +1361,8 @@ func (s *Store) List(ctx context.Context, repoID string, f ListFilter) ([]memory
 	}
 
 	var out []memory.Record
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		out = nil
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		rows, err := db.QueryContext(ctx, q, args...)
 		if err != nil {
 			return err
@@ -1743,18 +1832,21 @@ func (s *Store) MergeLifecycle(ctx context.Context, repoID string, incoming memo
 		} else if validTo.IsZero() && (status == memory.StatusArchived || status == memory.StatusSuperseded) {
 			validTo = inUpdated
 		}
-		if status == memory.StatusActive && incoming.ValidTo.IsZero() {
-			validTo = time.Time{}
-			supersededBy = ""
-		}
-
-		if status == memory.StatusSuperseded && supersededBy != "" {
+		// Reject cyclic superseded_by for any non-active status and for any explicit incoming
+		// superseded_by even when reactivating to active with a non-zero ValidTo.
+		if supersededBy != "" && (status != memory.StatusActive || strings.TrimSpace(incoming.SupersededBy) != "") {
 			cycle, err := wouldCreateSupersedeCycleTx(ctx, tx, repoID, incoming.ID, supersededBy)
 			if err != nil {
 				return err
 			}
 			if cycle {
 				return fmt.Errorf("superseding %s with %s would create a cycle", incoming.ID, supersededBy)
+			}
+		}
+		if status == memory.StatusActive {
+			supersededBy = ""
+			if incoming.ValidTo.IsZero() {
+				validTo = time.Time{}
 			}
 		}
 
@@ -1821,7 +1913,7 @@ func (s *Store) MergeLifecycle(ctx context.Context, repoID string, incoming memo
 			}
 		}
 
-		if status == memory.StatusActive && incoming.ValidTo.IsZero() {
+		if status == memory.StatusActive {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE record_edges
 				SET valid_to = ?
@@ -1951,12 +2043,8 @@ func (s *Store) EdgesFor(ctx context.Context, repoID, id string, includeInvalida
 	q += ` ORDER BY created_at DESC`
 
 	var out []memory.Edge
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		out = nil
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		rows, err := db.QueryContext(ctx, q, repoID, id, id)
 		if err != nil {
 			return err
@@ -1974,12 +2062,8 @@ func (s *Store) EdgesFor(ctx context.Context, repoID, id string, includeInvalida
 // ListEdges returns all edges belonging to repoID.
 func (s *Store) ListEdges(ctx context.Context, repoID string) ([]memory.Edge, error) {
 	var out []memory.Edge
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		out = nil
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		rows, err := db.QueryContext(ctx, `
 			SELECT id, repo_id, from_id, to_id, relation, note, valid_from, valid_to, created_at
 			FROM record_edges WHERE repo_id = ? ORDER BY created_at ASC`, repoID)
@@ -2198,12 +2282,8 @@ func (s *Store) ListVectors(ctx context.Context, repoID, model string) (map[stri
 	if model == "" {
 		return out, nil
 	}
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		clear(out)
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		rows, err := db.QueryContext(ctx, `
 			SELECT record_id, vector FROM record_vectors WHERE repo_id = ? AND model = ?`, repoID, model)
 		if err != nil {
@@ -2233,12 +2313,8 @@ func (s *Store) ListVectors(ctx context.Context, repoID, model string) (map[stri
 // ListMissingVectorRecords returns records in repoID lacking an embedding for model.
 func (s *Store) ListMissingVectorRecords(ctx context.Context, repoID, model string) ([]memory.Record, error) {
 	var out []memory.Record
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		out = nil
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		rows, err := db.QueryContext(ctx, `
 			SELECT `+selectRecordCols+`
 			FROM records r
@@ -2341,12 +2417,8 @@ func (s *Store) PruneOrphanEdges(ctx context.Context, repoID string) (int64, err
 // CheckIntegrity audits SQLite integrity, file/dir/sidecar permissions, FTS5 parity, orphan edges, and vectors.
 func (s *Store) CheckIntegrity(ctx context.Context, repoID, vectorModel string) (IntegrityReport, error) {
 	var rep IntegrityReport
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		rep = IntegrityReport{}
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 
 		// Scan ALL rows of PRAGMA integrity_check.
 		icRows, err := db.QueryContext(ctx, `PRAGMA integrity_check`)
@@ -2706,12 +2778,8 @@ func (s *Store) queryFTS(ctx context.Context, repoID, query string) (map[string]
 	if ftsExpr == "" {
 		return out, nil
 	}
-	err := execWithBusyRetry(ctx, func() error {
+	err := s.execRead(ctx, func(db *sql.DB) error {
 		clear(out)
-		db, connErr := s.roConn()
-		if connErr != nil {
-			return connErr
-		}
 		rows, err := db.QueryContext(ctx, `
 			SELECT id, bm25(records_fts, 0.0, 0.0, 4.0, 1.5, 2.0, 2.5, 1.5) AS rank
 			FROM records_fts

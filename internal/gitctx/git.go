@@ -1015,8 +1015,76 @@ func sanitizedGitEnv() []string {
 	return out
 }
 
+func shouldDisableFilters(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return false
+		}
+		if a == "-c" || a == "-C" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		return a == "diff" || a == "status"
+	}
+	return false
+}
+
+func disabledFilterArgs(ctx context.Context, dir string) []string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Enumerate all visible filter.<name>.* keys without executing any external driver.
+	cmd := exec.CommandContext(ctx, "git",
+		"-C", dir,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.pager=cat",
+		"config", "--name-only", "-z", "--get-regexp", `^filter\.`,
+	)
+	cmd.Env = sanitizedGitEnv()
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var args []string
+	for _, key := range splitNulNonEmpty(out) {
+		if len(key) <= len("filter.") || !strings.EqualFold(key[:len("filter.")], "filter.") {
+			continue
+		}
+		rest := key[len("filter."):]
+		dot := strings.LastIndexByte(rest, '.')
+		if dot <= 0 {
+			continue
+		}
+		driver := rest[:dot]
+		if driver == "" || strings.ContainsAny(driver, "=\x00") {
+			continue
+		}
+		if _, dup := seen[driver]; dup {
+			continue
+		}
+		seen[driver] = struct{}{}
+		args = append(args,
+			"-c", "filter."+driver+".clean=",
+			"-c", "filter."+driver+".process=",
+			"-c", "filter."+driver+".smudge=",
+			"-c", "filter."+driver+".required=false",
+		)
+	}
+	return args
+}
+
 func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, len(args)+12)
+	var filterArgs []string
+	if shouldDisableFilters(args) {
+		filterArgs = disabledFilterArgs(ctx, dir)
+	}
+	fullArgs := make([]string, 0, len(args)+len(filterArgs)+12)
 	fullArgs = append(fullArgs,
 		"-C", dir,
 		"-c", "core.quotepath=false",
@@ -1025,6 +1093,7 @@ func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 		"-c", "core.pager=cat",
 		"-c", "diff.external=",
 	)
+	fullArgs = append(fullArgs, filterArgs...)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = sanitizedGitEnv()

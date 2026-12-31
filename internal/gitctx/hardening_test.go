@@ -2,12 +2,14 @@ package gitctx
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dorokuma/engram/internal/memory"
 )
@@ -720,9 +722,11 @@ func TestENGRAM01DiffAndEnvHardening(t *testing.T) {
 	extDiffMarker := filepath.Join(markerDir, "extdiff_ran")
 	envExtDiffMarker := filepath.Join(markerDir, "env_extdiff_ran")
 	envConfigMarker := filepath.Join(markerDir, "env_config_ran")
+	filterCleanMarker := filepath.Join(markerDir, "filter_clean_ran")
+	filterProcessMarker := filepath.Join(markerDir, "filter_process_ran")
 
-	// Configure malicious repository-local textconv and external diff drivers.
-	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* diff=poc\n"), 0o644); err != nil {
+	// Configure malicious repository-local textconv, external diff, and required clean/process filter drivers.
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* diff=poc\n*.go filter=pwn\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit(t, repo, "config", "diff.poc.textconv", "sh -c 'touch "+textconvMarker+" && cat \"$1\"' --")
@@ -730,21 +734,34 @@ func TestENGRAM01DiffAndEnvHardening(t *testing.T) {
 	runGit(t, repo, "add", ".gitattributes")
 	runGit(t, repo, "commit", "-m", "chore: add gitattributes")
 
-	// Create a feature branch commit to exercise BranchMerged (squash patch-id path: diff + log -p).
+	// Create a 2-commit feature branch and squash-apply the combined change onto main so
+	// BranchMerged exercises isSquashMerged (diff + log -p + patch-id) and must return true.
 	runGit(t, repo, "checkout", "-b", "feat/poc")
-	if err := os.WriteFile(filepath.Join(repo, "base.go"), []byte("package base\n\nfunc ChangedOnBranch() {}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "squash_a.go"), []byte("package base\n\nfunc SquashA() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, repo, "add", "base.go")
-	runGit(t, repo, "commit", "-m", "feat: branch change")
+	runGit(t, repo, "add", "squash_a.go")
+	runGit(t, repo, "commit", "-m", "feat: squash part a")
+	if err := os.WriteFile(filepath.Join(repo, "squash_b.go"), []byte("package base\n\nfunc SquashB() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "squash_b.go")
+	runGit(t, repo, "commit", "-m", "feat: squash part b")
 
-	// Return to main and make both a different commit (to trigger isSquashMerged) and working-tree edits.
 	runGit(t, repo, "checkout", "main")
-	if err := os.WriteFile(filepath.Join(repo, "main_only.go"), []byte("package base\n\nfunc MainOnly() {}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "squash_a.go"), []byte("package base\n\nfunc SquashA() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, repo, "add", "main_only.go")
-	runGit(t, repo, "commit", "-m", "chore: main commit")
+	if err := os.WriteFile(filepath.Join(repo, "squash_b.go"), []byte("package base\n\nfunc SquashB() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "squash_a.go", "squash_b.go")
+	runGit(t, repo, "commit", "-m", "feat: squash merge feat/poc")
+
+	// Enable malicious required clean/process filter after setup commits, then dirty a tracked .go file.
+	runGit(t, repo, "config", "filter.pwn.clean", "sh -c 'touch "+filterCleanMarker+" && cat'")
+	runGit(t, repo, "config", "filter.pwn.process", "sh -c 'touch "+filterProcessMarker+" && exit 1'")
+	runGit(t, repo, "config", "filter.pwn.required", "true")
 
 	if err := os.WriteFile(filepath.Join(repo, "base.go"), []byte("package base\n\nfunc WorkingTreeEdit() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -777,16 +794,33 @@ func TestENGRAM01DiffAndEnvHardening(t *testing.T) {
 		}
 	}
 
-	// Exercise DiffChangedSymbols (unstaged HEAD diff + staged diff) and BranchMerged.
-	_ = DiffChangedSymbols(ctx, repo, false, "")
-	runGit(t, repo, "add", "base.go")
-	_ = DiffChangedSymbols(ctx, repo, true, "")
+	// Exercise ChangedFiles, DiffChangedSymbols (unstaged HEAD diff + staged diff), and BranchMerged,
+	// asserting real outputs so an early git failure can never cause a false green.
+	changed, err := ChangedFiles(ctx, repo)
+	if err != nil {
+		t.Fatalf("ChangedFiles failed: %v", err)
+	}
+	if !containsStr(changed, "base.go") {
+		t.Errorf("ChangedFiles missing base.go; got %v", changed)
+	}
+	unstagedSyms := DiffChangedSymbols(ctx, repo, false, "")
+	if !containsStr(unstagedSyms, "WorkingTreeEdit") {
+		t.Errorf("DiffChangedSymbols(unstaged) missing WorkingTreeEdit; got %v", unstagedSyms)
+	}
+	// Stage base.go with filters disabled so test setup itself does not trigger the trap.
+	runGit(t, repo, "-c", "filter.pwn.clean=", "-c", "filter.pwn.process=", "-c", "filter.pwn.smudge=", "-c", "filter.pwn.required=false", "add", "base.go")
+	stagedSyms := DiffChangedSymbols(ctx, repo, true, "")
+	if !containsStr(stagedSyms, "WorkingTreeEdit") {
+		t.Errorf("DiffChangedSymbols(staged) missing WorkingTreeEdit; got %v", stagedSyms)
+	}
 	featSHA := runGit(t, repo, "rev-parse", "feat/poc")
-	_ = BranchMerged(ctx, repo, "feat/poc", "main", featSHA)
+	if !BranchMerged(ctx, repo, "feat/poc", "main", featSHA) {
+		t.Errorf("BranchMerged(feat/poc, main) = false, want true via squash patch-id match")
+	}
 
-	for _, marker := range []string{textconvMarker, extDiffMarker, envExtDiffMarker, envConfigMarker} {
+	for _, marker := range []string{textconvMarker, extDiffMarker, envExtDiffMarker, envConfigMarker, filterCleanMarker, filterProcessMarker} {
 		if _, err := os.Stat(marker); err == nil {
-			t.Errorf("git command executed untrusted driver/hook, marker created: %s", marker)
+			t.Errorf("git command executed untrusted driver/filter/hook, marker created: %s", marker)
 		} else if !os.IsNotExist(err) {
 			t.Errorf("stat marker %s: %v", marker, err)
 		}
@@ -810,6 +844,18 @@ func TestENGRAM04ReadNotesLedgersSizeLimit(t *testing.T) {
 	got, err := readNotesLedgersWithLimit(ctx, repo, 4096)
 	if err != nil || len(got) != 1 || len(got[0]) != len(payload) {
 		t.Fatalf("expected note blob within limit to succeed, got len=%d err=%v", len(got), err)
+	}
+
+	// Directly exercise gitRunRawLimited's kill+wait+errGitOutputTooLarge fallback path
+	// (bypassing readNotesLedgersWithLimit's cat-file -s preflight check).
+	noteList := strings.Fields(runGit(t, repo, "notes", "--ref="+NotesRef, "list"))
+	if len(noteList) < 1 {
+		t.Fatalf("expected note entry in %s list", NotesRef)
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := gitRunRawLimited(tctx, repo, 1024, "cat-file", "blob", noteList[0]); !errors.Is(err, errGitOutputTooLarge) {
+		t.Fatalf("expected errGitOutputTooLarge from gitRunRawLimited, got %v", err)
 	}
 }
 
