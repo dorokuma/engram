@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
+### Added
+- **MCP Repository Confinement & True Read-Only Mode (`internal/cli`, `internal/mcpserver`, `internal/service`, `internal/store`, `internal/gitctx`)**: Added fail-closed `--restrict-to-default-repo`, `--allowed-roots` (symlink-resolved and pinned at startup), `--require-project-path`, and `--read-only` flags to `engram mcp` and `engram mcp-config`. Read-only mode uses `gitctx.DiscoverReadOnly` and `service.OpenReadOnly`, exposes read-only instructions/tool descriptions, and rejects write actions plus mutating flags (`archive_merged_dead_ends`, `apply`, `fix`) without creating or mutating the store or `repo_id`.
+- **Single Version Source & Release Gate (`VERSION`, `internal/version`, `scripts/release-check.sh`, `Makefile`, `.github/workflows/release.yml`)**: Unified build versioning on root `VERSION` and `var Version` in `internal/version/version.go` (overridden via `-ldflags -X`), added `scripts/release-check.sh` (`gate` and `--ci` modes) verifying clean tree, strict SemVer, version parity, `CHANGELOG.md` heading, and injection effectiveness, and wired `make build`/`make release-check` plus release workflow tag verification.
+- **Cross-Platform Init Lock Hardening (`internal/store`)**: Added Windows `LockFileEx`/reparse-point-safe init locking in `lock_windows.go` (OBS-02).
+
+### Changed
+- **Documentation & Bilingual Homepage (`README.md`, `README.zh-CN.md`, `docs/INTEGRATIONS.md`, `assets/`)**: Redesigned both READMEs with dark/light memory atlas hero and diff guard SVGs, a two-column feature table, and a memory kinds legend; polished header hierarchy and bilingual technical tone.
+
+### Fixed
+- **Git Execution & Env Hardening (`internal/gitctx`)**: Stripped `GIT_CONFIG_*` and unsafe `GIT_*` env vars (case-insensitive), hardened `gitCmd` `-c` flags, and passed `--no-ext-diff --no-textconv` on `diff`/`log -p`/`show` (ENGRAM-01); disabled discovered `filter.<name>` `clean`/`process`/`smudge`/`required` keys on `git diff`/`status` (including drivers containing `=` via `GIT_CONFIG_COUNT`/`KEY`/`VALUE`) and disabled submodule dirty/summary checks (`diff.ignoreSubmodules=dirty`, `status.submoduleSummary=false`, `--ignore-submodules=dirty`).
+- **Read-Only SQLite TOCTOU & Symlink Guards (`internal/store`)**: Closed the `OpenReadOnly` `immutable=1` TOCTOU window via WAL re-check, closed-writer main DB update detection (stat + SQLite header counters), `execRead` upgrade-and-retry, corrupt/IO retry, transparent `mode=ro` upgrade guarded by `roClosed` against `Close` races, and `rejectStoreSymlinkComponents` checks before opening or upgrading read-only handles (ENGRAM-02). Rejected symlinked store directory, database file, init lock, and WAL/SHM sidecars in both `OpenWithOptions` and `OpenReadOnly`; opened Unix init locks with `syscall.O_NOFOLLOW` and verified regular files (OBS-02).
+- **Lifecycle Merge & Cycle Validation (`internal/store`)**: Checked supersede cycles across all non-active statuses and explicit incoming `superseded_by` before `UPDATE`, cleared stale `valid_to`/`superseded_by` on active reactivation (even with non-zero `ValidTo`), and closed open `supersedes` edges when `status` is active or `superseded_by` is empty (ENGRAM-03).
+- **Bounded Ledger Reads (`internal/gitctx`, `internal/service`)**: Enforced `MaxLedgerBytes` in `ReadNotesLedgers` (`cat-file -s` + `LimitReader`, with bounded `gitRunRawLimited` kill/wait handling) and `readJSONLLines` (bounded `ReadLine`) (ENGRAM-04).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
